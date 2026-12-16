@@ -28,7 +28,7 @@
   <main>
     <section class="hero">
       <div class="hero-copy">
-        <div class="eyebrow"><span class="pulse"></span> Beta 0.3.1 · Windows · Chrome + Яндекс Браузер</div>
+        <div class="eyebrow"><span class="pulse"></span> Beta 0.3.2 · Windows и Mac · Chrome + Яндекс Браузер</div>
         <h1>YouTube-эфир<br><span class="grad">по-русски.</span><br>Голосом и субтитрами.</h1>
         <p class="lead">Расширение для Chrome и Яндекс Браузера, которое слушает англоязычную речь и озвучивает её живым нейроголосом с русскими интонациями. Локальный движок, без облачного аккаунта и подписки.</p>
         <div class="actions">
@@ -108,7 +108,7 @@
         <div class="panel">
           <h3>Установщик кладёт</h3>
           <ul class="check-list">
-            <li>Расширение <strong>RU Live Voice 0.3.1</strong> для Chrome и Яндекс Браузера</li>
+            <li>Расширение <strong>RU Live Voice 0.3.2</strong> для Chrome и Яндекс Браузера</li>
             <li>Изолированный Python 3.11 + нужные библиотеки</li>
             <li>Модель распознавания речи SenseVoice (≈ 230 МБ)</li>
             <li>Нейроголос Silero v5.6 RU (≈ 300 МБ)</li>
@@ -118,7 +118,7 @@
         <div class="panel warning-panel">
           <h3>Что нужно знать</h3>
           <ul class="check-list">
-            <li>Только <strong>Windows 10/11 x64</strong></li>
+            <li><strong>Windows 10/11 x64</strong> или <strong>Mac на Apple Silicon с macOS 14+</strong></li>
             <li>Интернет при установке и ~1 ГБ свободного места</li>
             <li>Установщик не подписан сертификатом: SmartScreen может спросить подтверждение</li>
             <li>Один раз нужно включить «Режим разработчика» и нажать «Загрузить распакованное расширение»</li>
@@ -137,10 +137,13 @@
         <li><div class="step-num">1</div><div><h3>Скачайте и запустите установщик</h3><p>Ссылка <a href="https://github.com/Sparkyst/ru-live-voice/releases/latest/download/RULiveVoice-Setup.exe" rel="noopener">RULiveVoice-Setup.exe</a> всегда ведёт на последний релиз. Если SmartScreen покажет предупреждение: «Подробнее» → «Всё равно запустить». Код установщика открыт в репозитории.</p></div></li>
         <li><div class="step-num">2</div><div><h3>Дождитесь загрузки движка и моделей</h3><p>Установщик скачает около 600 МБ (Python-зависимости и модели) и создаст папку <code>%LOCALAPPDATA%\RULiveVoice</code>. Время зависит от скорости интернета — обычно 5–15 минут.</p></div></li>
         <li><div class="step-num">3</div><div><h3>Включите расширение в браузере</h3><p>Установщик сам откроет страницы расширений Chrome и/или Яндекс Браузера. Включите «Режим разработчика», нажмите «Загрузить распакованное расширение», вставьте путь из буфера обмена (Ctrl+V) и выберите папку <code>extension</code>.</p></div></li>
-        <li><div class="step-num">4</div><div><h3>Запустите переводчик</h3><p>Дважды кликните ярлык «RU Live Voice — запустить переводчик» на рабочем столе. Не закрывайте его окно. Откройте эфир в браузере с расширением: голос и субтитры начнутся автоматически.</p></div></li>
+        <li><div class="step-num">4</div><div><h3>Запустите переводчик</h3><p>Дважды кликните ярлык «RU Live Voice - запустить переводчик» на рабочем столе. Не закрывайте его окно. Откройте любой прямой эфир YouTube в браузере с расширением: переводчик сам подключится к нему, голос и субтитры начнутся через 10–15 секунд.</p></div></li>
       </ol>
       <div class="callout">
-        <strong>Свой эфир.</strong> По умолчанию переводчик настроен на <a href="https://www.youtube.com/watch?v=38f14vHSCFo" rel="noopener">этот ролик</a>. Чтобы переводить другой прямой эфир, замените <code>youtube_url</code> в <code>%LOCALAPPDATA%\RULiveVoice\app\config.json</code> и перезапустите переводчик. Поддерживаются публичные прямые трансляции YouTube, для которых доступен HLS-аудиопоток.
+        <strong>Любой эфир.</strong> Переводится прямой эфир из активной вкладки YouTube — ничего настраивать не нужно. Записи и обычные видео не переводятся. <strong>Голос</strong> меняется в окне расширения: женские Baya, Xenia, Kseniya или мужские Aidar, Eugene.
+      </div>
+      <div class="callout">
+        <strong>Mac (Apple Silicon, macOS 14+).</strong> Откройте «Терминал» и выполните: <code>curl -fsSL https://raw.githubusercontent.com/Sparkyst/ru-live-voice/main/installer/install_mac.sh | bash</code>. Дальше так же: «Режим разработчика» → «Загрузить распакованное расширение» → Cmd+Shift+G → <code>~/RULiveVoice/extension</code>, затем ярлык «RU Live Voice - запустить переводчик» на рабочем столе. Mac на Intel не поддерживается. Версия для Mac пока не проверена на реальном компьютере.
       </div>
     </section>
 

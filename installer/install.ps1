@@ -158,16 +158,18 @@ $appDir = Join-Path $InstallDir 'app'
 $oldConfig = $null
 $configPath = Join-Path $appDir 'config.json'
 if (Test-Path -LiteralPath $configPath) { $oldConfig = Get-Content -Raw -Encoding UTF8 -LiteralPath $configPath }
+# 0.3.1 and older pinned one demo stream; 0.3.2+ follows the browser tab instead.
+if ($oldConfig -and $oldConfig -match '38f14vHSCFo') { $oldConfig = $null }
 if (Test-Path -LiteralPath $appDir) { Remove-Item -LiteralPath $appDir -Recurse -Force }
 Copy-Item -LiteralPath (Join-Path $PayloadDir 'backend') -Destination $appDir -Recurse
 if ($oldConfig) {
     [System.IO.File]::WriteAllText($configPath, $oldConfig, (New-Object System.Text.UTF8Encoding($false)))
 } elseif (-not (Test-Path -LiteralPath $configPath)) {
-    $defaultConfig = "{`r`n  `"youtube_url`": `"https://www.youtube.com/watch?v=38f14vHSCFo`"`r`n}`r`n"
+    $defaultConfig = "{}`r`n"
     [System.IO.File]::WriteAllText($configPath, $defaultConfig, (New-Object System.Text.UTF8Encoding($false)))
 }
 Say ('  движок: ' + $appDir) 'Green'
-Say '  ссылка на эфир хранится в app\config.json (youtube_url). Её можно заменить на другой YouTube-эфир.' 'DarkGray'
+Say '  переводчик сам подключается к прямому эфиру, открытому в активной вкладке YouTube.' 'DarkGray'
 
 if (-not $SkipBackend) {
     # Python runtime
@@ -343,7 +345,7 @@ Write-Host ''
 Write-Host 'Запуск перевода: ярлык «RU Live Voice - запустить переводчик» на рабочем столе.' -ForegroundColor White
 Write-Host 'Он запускает локальный движок (окно с логами нельзя закрывать во время просмотра).'
 Write-Host 'Остановка: ярлык «RU Live Voice - остановить» или Ctrl+C в окне движка.'
-Write-Host 'Ссылка на эфир по умолчанию — в app\config.json; её можно поменять на другой YouTube-эфир.'
+Write-Host 'Эфир выбирать не нужно: переводчик берёт прямой эфир из активной вкладки YouTube.'
 Write-Host ''
 Write-Host 'Важно: расширение работает с локальным движком на этом ПК.' -ForegroundColor DarkYellow
 Write-Host 'Звук эфира идёт в Speech Recognition на этом же ПК, текст перевода уходит в публичный переводчик (clients5.google.com / MyMemory).'

@@ -19,7 +19,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message) return undefined;
 
   if (message.type === 'getState') {
-    fetch(STATE_URL + '?t=' + Date.now(), { cache: 'no-store' })
+    const watch = typeof message.watch === 'string' && /^[A-Za-z0-9_-]{11}$/.test(message.watch)
+      ? '&watch=' + message.watch : '';
+    fetch(STATE_URL + '?t=' + Date.now() + watch, { cache: 'no-store', headers: { 'X-RULV': '1' } })
       .then((response) => {
         if (!response.ok) throw new Error('HTTP ' + response.status);
         return response.json();

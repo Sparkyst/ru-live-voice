@@ -15,7 +15,7 @@ Copy-Item -LiteralPath (Join-Path $repo 'extension') -Destination (Join-Path $pa
 Copy-Item -LiteralPath (Join-Path $repo 'backend') -Destination (Join-Path $payload 'backend') -Recurse
 Get-ChildItem -LiteralPath (Join-Path $payload 'backend') -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
 Get-ChildItem -LiteralPath (Join-Path $payload 'backend') -Recurse -File -Filter '*.pyc' | Remove-Item -Force
-$cfg = @{ youtube_url = 'https://www.youtube.com/watch?v=38f14vHSCFo' } | ConvertTo-Json
+$cfg = '{}'
 [IO.File]::WriteAllText((Join-Path $payload 'backend\config.json'), ($cfg + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 
 Copy-Item -LiteralPath (Join-Path $root 'install.cmd') -Destination (Join-Path $stage 'install.cmd') -Force

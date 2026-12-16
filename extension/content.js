@@ -56,7 +56,8 @@
   function isTargetPage() {
     try {
       const videoId = currentVideoId();
-      return !!videoId && videoId === (bridgeVideoId || FALLBACK_VIDEO_ID);
+      const target = bridgeVideoId === null ? FALLBACK_VIDEO_ID : bridgeVideoId;
+      return !!videoId && videoId === target;
     } catch (_) {
       return false;
     }
@@ -283,6 +284,18 @@
 
   // ---------- state polling ---------------------------------------------
 
+  // Ask the local engine to follow the stream in this tab, but only from the
+  // tab the user is actually looking at (avoids two tabs fighting).
+  function watchRequest() {
+    try {
+      if (document.visibilityState !== 'visible' || !document.hasFocus()) return '';
+      const id = currentVideoId();
+      return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
   function sendGetState() {
     return new Promise((resolve) => {
       try {
@@ -290,7 +303,7 @@
           resolve({ ok: false, error: 'Контекст расширения обновляется — перезагрузи страницу.' });
           return;
         }
-        chrome.runtime.sendMessage({ type: 'getState' }, (response) => {
+        chrome.runtime.sendMessage({ type: 'getState', watch: watchRequest() }, (response) => {
           const lastError = chrome.runtime.lastError;
           if (lastError) resolve({ ok: false, error: lastError.message });
           else resolve(response || { ok: false, error: 'Нет ответа от фоновой службы' });
@@ -303,7 +316,7 @@
 
   function onState(state) {
     if (!state || typeof state.seq !== 'number') return;
-    if (typeof state.videoId === 'string' && state.videoId) bridgeVideoId = state.videoId;
+    if (typeof state.videoId === 'string') bridgeVideoId = state.videoId;
 
     if (!isTargetPage()) {
       if (wasTarget) {

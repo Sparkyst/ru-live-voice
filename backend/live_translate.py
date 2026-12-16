@@ -54,8 +54,20 @@ def extract_video_id(value: str) -> str:
         return ''
 
 
-URL = os.environ.get('YT_LIVE_URL') or CONFIG.get('youtube_url') or 'https://www.youtube.com/watch?v=38f14vHSCFo'
-VIDEO_ID = extract_video_id(URL)
+VIDEO_ID_RE = re.compile(r'^[A-Za-z0-9_-]{11}$')
+
+
+def watch_url(video_id: str) -> str:
+    return 'https://www.youtube.com/watch?v=' + video_id if video_id else ''
+
+
+# Optional pinned start stream (env or config). Without it the translator idles
+# until the extension reports the live stream that is open in the active tab.
+_PINNED = os.environ.get('YT_LIVE_URL') or CONFIG.get('youtube_url') or ''
+VIDEO_ID = extract_video_id(_PINNED) if _PINNED else ''
+if not VIDEO_ID_RE.match(VIDEO_ID or ''):
+    VIDEO_ID = ''
+URL = watch_url(VIDEO_ID)
 HOST = '127.0.0.1'
 PORT = int(os.environ.get('LIVE_TRANSLATE_PORT') or CONFIG.get('translate_port') or 48765)
 SENSEVOICE_DIR = Path(os.environ.get('RULIVE_SENSEVOICE_DIR') or (HOME_DIR / 'models' / 'sensevoice'))
@@ -117,6 +129,14 @@ class State:
         self.last_segment_at = None
         self.video_id = VIDEO_ID
 
+    def reset(self, video_id):
+        with self.lock:
+            self.segments = []
+            self.video_id = video_id
+            self.last_segment_at = None
+            self.status = 'Подключаюсь к эфиру…'
+            self.level = 'warn'
+
     def set_status(self, text, level='warn'):
         with self.lock:
             self.status = text
@@ -145,10 +165,55 @@ class State:
             return {'status': self.status, 'level': self.level,
                     'segments': list(self.segments), 'seq': self.seq,
                     'uptime': int(time.time() - self.started),
-                    'videoId': self.video_id, 'videoUrl': URL}
+                    'videoId': self.video_id, 'videoUrl': watch_url(self.video_id)}
+
+
+class Target:
+    """Which live stream to capture. Follows the active YouTube tab."""
+
+    def __init__(self, video_id):
+        self.lock = threading.Lock()
+        self.video_id = video_id
+        self.gen = 0
+        self.proc = None
+
+    def get(self):
+        with self.lock:
+            return self.video_id, self.gen
+
+    def request(self, video_id: str) -> bool:
+        if not VIDEO_ID_RE.match(video_id or ''):
+            return False
+        with self.lock:
+            if video_id == self.video_id:
+                return False
+            self.video_id = video_id
+            self.gen += 1
+            proc = self.proc
+        log('Switching to stream', video_id)
+        STATE.reset(video_id)
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        return True
+
+    def wait_change(self, gen, timeout=None):
+        """Block until the target changes (True), timeout or stop (False)."""
+        end = None if timeout is None else time.time() + timeout
+        while not STOP.is_set():
+            with self.lock:
+                if self.gen != gen:
+                    return True
+            if end is not None and time.time() >= end:
+                return False
+            time.sleep(0.3)
+        return False
 
 
 STATE = State()
+TARGET = Target(VIDEO_ID)
 
 
 class SpeechWorker:
@@ -235,7 +300,7 @@ def pcm_rms(frame: bytes) -> float:
     return (sum(float(x) * float(x) for x in a) / len(a)) ** 0.5
 
 
-def read_audio(stream, items: queue.Queue):
+def read_audio(stream, items: queue.Queue, gen: int = 0):
     """Endpoint the PCM stream and enqueue utterances for transcription."""
     pre = deque(maxlen=PRE_ROLL_FRAMES)
     seg = []
@@ -270,7 +335,7 @@ def read_audio(stream, items: queue.Queue):
             if voiced >= MIN_VOICED_FRAMES:
                 pcm = b''.join(seg)
                 reason = 'pause' if silence >= SILENCE_END_FRAMES else 'maxlen'
-                item = {'pcm': pcm, 'cut_at': time.time(), 'speech_started': speech_started}
+                item = {'pcm': pcm, 'cut_at': time.time(), 'speech_started': speech_started, 'gen': gen}
                 log('ENDPOINT reason=%s sec=%.1f voiced=%d frames=%d' % (reason, len(pcm) / 32000, voiced, len(seg)))
                 try:
                     items.put(item, timeout=3)
@@ -284,7 +349,7 @@ def read_audio(stream, items: queue.Queue):
     # Flush a tail when the broadcast ends while a sentence is in progress.
     if speaking and voiced >= MIN_VOICED_FRAMES:
         try:
-            items.put({'pcm': b''.join(seg), 'cut_at': time.time(), 'speech_started': speech_started}, timeout=3)
+            items.put({'pcm': b''.join(seg), 'cut_at': time.time(), 'speech_started': speech_started, 'gen': gen}, timeout=3)
         except queue.Full:
             pass
 
@@ -295,6 +360,8 @@ def processor(items: queue.Queue, worker: SpeechWorker):
         if item is None:
             return
         try:
+            if item.get('gen', 0) != TARGET.get()[1]:
+                continue  # phrase from a stream the user has already left
             pcm = item['pcm']
             seconds = len(pcm) / (SAMPLE_RATE * 2)
             t0 = time.time()
@@ -313,6 +380,8 @@ def processor(items: queue.Queue, worker: SpeechWorker):
             if not ru:
                 log('Translation missing for:', en)
                 continue
+            if item.get('gen', 0) != TARGET.get()[1]:
+                continue
             now = time.time()
             STATE.add(en, ru, seconds, now - item['speech_started'])
             log('PROCESSING detail stt=%.2fs total=%.2fs' % (result.get('inferenceSeconds', 0), now - t0))
@@ -325,10 +394,10 @@ def stdout_probe(cmd, **kw):
                           timeout=kw.pop('timeout', 120), **kw)
 
 
-def get_audio_manifest():
+def get_audio_manifest(url):
     log('Resolving live audio manifest with yt-dlp')
     # 234 is YouTube's high-quality live audio-only HLS rendition (better for STT).
-    p = stdout_probe([*YTDLP_CMD, '-q', '--no-warnings', '--no-playlist', '-f', '234/bestaudio', '-g', URL], timeout=120)
+    p = stdout_probe([*YTDLP_CMD, '-q', '--no-warnings', '--no-playlist', '-f', '234/bestaudio', '-g', url], timeout=120)
     if p.returncode != 0:
         raise RuntimeError((p.stderr or p.stdout or 'yt-dlp failed')[:1000])
     urls = [line.strip() for line in p.stdout.splitlines() if line.strip().startswith('http')]
@@ -337,31 +406,71 @@ def get_audio_manifest():
     return urls[0]
 
 
-def stream_is_live() -> bool:
+def live_status(url) -> str:
+    """yt-dlp live_status: is_live / is_upcoming / was_live / not_live ... ('' on error)."""
     try:
-        p = stdout_probe([*YTDLP_CMD, '--skip-download', '--no-warnings', '--print', 'live_status', URL], timeout=60)
+        p = stdout_probe([*YTDLP_CMD, '--skip-download', '--no-warnings', '--no-playlist',
+                          '--print', 'live_status', url], timeout=60)
         status = p.stdout.strip().splitlines()[-1].strip() if p.stdout.strip() else ''
-        log('yt-dlp live_status =', status)
-        return status == 'is_live'
+        log('yt-dlp live_status =', status or '?')
+        return status
     except Exception as e:
         log('Could not check live status:', type(e).__name__, e)
-        return False
+        return ''
+
+
+def stream_is_live(url) -> bool:
+    return live_status(url) == 'is_live'
 
 
 def capture_loop(items: queue.Queue):
     attempt = 0
+    checked_gen = None
     while not STOP.is_set():
+        video_id, gen = TARGET.get()
+        if not video_id:
+            STATE.set_status('Откройте прямой эфир YouTube — перевод подключится сам', 'warn')
+            TARGET.wait_change(gen)
+            continue
+        url = watch_url(video_id)
+        if checked_gen != gen:
+            attempt = 0
+            STATE.set_status('Проверяю, что это прямой эфир…', 'warn')
+            status = live_status(url)
+            if TARGET.get()[1] != gen:
+                continue
+            if status == 'is_upcoming':
+                STATE.set_status('Эфир ещё не начался — жду начала', 'warn')
+                TARGET.wait_change(gen, 30)
+                continue
+            if status in ('was_live', 'not_live', 'post_live'):
+                STATE.set_status('Это не прямой эфир. RU Live Voice переводит только прямые эфиры YouTube', 'ended')
+                TARGET.wait_change(gen)
+                continue
+            if status != 'is_live':
+                STATE.set_status('Не удалось проверить эфир — пробую снова…', 'error')
+                TARGET.wait_change(gen, 5)
+                continue
+            checked_gen = gen
         attempt += 1
         proc = None
         try:
             STATE.set_status('Подключаюсь к прямому эфиру…', 'warn')
-            manifest = get_audio_manifest()
+            manifest = get_audio_manifest(url)
+            if TARGET.get()[1] != gen:
+                continue
             args = [FFMPEG, '-hide_banner', '-nostdin', '-loglevel', 'warning',
                     '-live_start_index', '-1', '-i', manifest,
                     '-vn', '-f', 's16le', '-ac', '1', '-ar', str(SAMPLE_RATE), '-']
-            log('Starting ffmpeg live capture, attempt', attempt)
+            log('Starting ffmpeg live capture for', video_id, 'attempt', attempt)
             proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, bufsize=0)
+            with TARGET.lock:
+                switched = TARGET.gen != gen
+                if not switched:
+                    TARGET.proc = proc
+            if switched:
+                continue
             # Drain stderr in the background to prevent pipe blocking.
             def drain_stderr(pr):
                 try:
@@ -372,20 +481,27 @@ def capture_loop(items: queue.Queue):
                     pass
             threading.Thread(target=drain_stderr, args=(proc,), daemon=True).start()
             STATE.set_status('Слушаю эфир • русский перевод идёт', 'ok')
-            read_audio(proc.stdout, items)
+            read_audio(proc.stdout, items, gen)
             log('Audio stream ended')
             if STOP.is_set():
                 break
-            if not stream_is_live():
+            if TARGET.get()[1] != gen:
+                continue
+            if not stream_is_live(url):
                 STATE.set_status('Эфир закончился. Спасибо за просмотр!', 'ended')
-                break
+                TARGET.wait_change(gen)
+                continue
             STATE.set_status('Поток переподключается…', 'warn')
             time.sleep(1.5)
         except Exception as e:
             log('Capture error:', type(e).__name__, e)
-            STATE.set_status('Нет соединения с эфиром — пробую снова…', 'error')
-            time.sleep(2.5)
+            if TARGET.get()[1] == gen:
+                STATE.set_status('Нет соединения с эфиром — пробую снова…', 'error')
+                TARGET.wait_change(gen, 2.5)
         finally:
+            with TARGET.lock:
+                if TARGET.proc is proc:
+                    TARGET.proc = None
             if proc is not None:
                 try:
                     proc.terminate()
@@ -395,9 +511,9 @@ def capture_loop(items: queue.Queue):
                         proc.kill()
                     except Exception:
                         pass
-        if attempt >= 25:
-            STATE.set_status('Не удалось удержать соединение с эфиром', 'error')
-            break
+        if attempt >= 25 and TARGET.get()[1] == gen:
+            STATE.set_status('Не удалось удержать соединение с эфиром. Обновите вкладку с эфиром', 'error')
+            TARGET.wait_change(gen)
 
 
 PAGE = r'''<!doctype html>
@@ -505,10 +621,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        path = urllib.parse.urlsplit(self.path).path
+        parts = urllib.parse.urlsplit(self.path)
+        path = parts.path
         if path == '/':
             self.send_body(PAGE.encode('utf-8'), 'text/html; charset=utf-8')
         elif path == '/api/state':
+            # Only the extension may switch streams: a custom header cannot be sent
+            # cross-origin by ordinary web pages without a CORS preflight we never allow.
+            watch = (urllib.parse.parse_qs(parts.query).get('watch') or [''])[0]
+            if watch and self.headers.get('X-RULV') == '1':
+                TARGET.request(watch)
             self.send_body(json.dumps(STATE.snapshot(), ensure_ascii=False).encode('utf-8'),
                            'application/json; charset=utf-8')
         elif path == '/health':
@@ -526,7 +648,7 @@ def start_http():
 
 
 def main():
-    log('Starting live translator for', URL)
+    log('Starting live translator for', URL or 'the live stream open in the browser tab')
     log('Board:', f'http://{HOST}:{PORT}/')
     server = start_http()
     worker = SpeechWorker()
