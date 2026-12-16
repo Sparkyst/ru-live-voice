@@ -1,11 +1,11 @@
 #rulv-caption {
   position: fixed !important;
   left: 50% !important;
-  bottom: 11vh !important;
+  bottom: 10vh !important;
   transform: translateX(-50%) !important;
   z-index: 2147483647 !important;
   width: max-content !important;
-  max-width: min(92vw, 1180px) !important;
+  max-width: min(78vw, 860px) !important;
   margin: 0 !important;
   padding: 0 !important;
   border: 0 !important;
@@ -17,7 +17,7 @@
   display: flex !important;
   flex-direction: column !important;
   align-items: center !important;
-  gap: 5px !important;
+  gap: 3px !important;
 }
 
 #rulv-caption.rulv-hidden {
@@ -28,18 +28,18 @@
   display: inline-block !important;
   max-width: 100% !important;
   margin: 0 !important;
-  padding: 8px 18px !important;
+  padding: 4px 12px !important;
   border: 0 !important;
-  border-radius: 12px !important;
-  background: rgba(5, 10, 18, 0.84) !important;
+  border-radius: 8px !important;
+  background: rgba(5, 10, 18, 0.78) !important;
   color: #ffffff !important;
   font-family: "Segoe UI", Arial, sans-serif !important;
-  font-size: clamp(20px, 2.45vw, 38px) !important;
-  font-weight: 650 !important;
-  line-height: 1.28 !important;
+  font-size: clamp(15px, 1.22vw, 22px) !important;
+  font-weight: 600 !important;
+  line-height: 1.25 !important;
   letter-spacing: -0.005em !important;
   text-align: center !important;
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9) !important;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85) !important;
   overflow-wrap: anywhere !important;
   box-decoration-break: clone !important;
   -webkit-box-decoration-break: clone !important;
@@ -49,16 +49,16 @@
   display: inline-block !important;
   max-width: 100% !important;
   margin: 0 !important;
-  padding: 3px 10px !important;
+  padding: 2px 7px !important;
   border: 0 !important;
-  border-radius: 7px !important;
-  background: rgba(5, 10, 18, 0.62) !important;
+  border-radius: 5px !important;
+  background: rgba(5, 10, 18, 0.55) !important;
   color: #dbe6f7 !important;
   font-family: "Segoe UI", Arial, sans-serif !important;
-  font-size: clamp(12px, 1.12vw, 18px) !important;
+  font-size: clamp(10px, 0.7vw, 12px) !important;
   font-weight: 500 !important;
-  line-height: 1.35 !important;
+  line-height: 1.3 !important;
   text-align: center !important;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9) !important;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.8) !important;
   overflow-wrap: anywhere !important;
 }

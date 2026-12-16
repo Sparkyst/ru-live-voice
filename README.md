@@ -5,7 +5,7 @@
 **Страница установки: https://sparkyst.github.io/ru-live-voice/**  
 **Релизы: https://github.com/Sparkyst/ru-live-voice/releases/latest**
 
-> Beta 0.3.0 · Windows 10/11 x64 · только прямые эфиры YouTube · локальный движок без подписки.
+> Beta 0.3.1 · Windows 10/11 x64 · только прямые эфиры YouTube · локальный движок без подписки.
 
 ## Что это
 
