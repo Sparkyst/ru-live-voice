@@ -74,7 +74,7 @@ class FakeAudio {
 }
 FakeAudio.instances = [];
 
-function makeHarness(initialStored, initialState) {
+function makeHarness(initialStored, initialState, options = {}) {
   const timers = [];
   const stateQueue = [];
   let lastState = initialState || { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok' };
@@ -88,9 +88,9 @@ function makeHarness(initialStored, initialState) {
   body.isConnected = true;
   const doc = new Elem('html');
   doc.appendChild(body);
-  const video = { paused: false, muted: true, volume: 1 };
+  const video = { paused: false, muted: options.videoMuted === true, volume: 1 };
   const player = {
-    classList: { contains: (name) => name === 'ytp-live' ? false : false },
+    classList: { contains: (name) => options.live === true && name === 'ytp-live' },
     querySelector: () => null
   };
   const document = {
@@ -164,7 +164,7 @@ function makeHarness(initialStored, initialState) {
   function state(seq, segments) {
     return { seq, videoId: '38f14vHSCFo', segments: segments || [], level: 'ok', status: 'ok' };
   }
-  return { chrome, document, video, timers, stateQueue, synthRequests, getStateMessages, changeStorage, respondSynth, nextPoll, state, stored };
+  return { chrome, document, video, sandbox, timers, stateQueue, synthRequests, getStateMessages, changeStorage, respondSynth, nextPoll, state, stored };
 }
 
 async function testVolumeZeroAndImmediateChange() {
@@ -210,8 +210,27 @@ async function testVolumeZeroAndImmediateChange() {
   assert.strictEqual(findById(h.document.body, 'rulv-ru').textContent, 'Третий субтитр.');
 }
 
-async function testRateIsExactAndNoBacklogBoost() {
-  const h = makeHarness({ volume: 1, rate: 1.5, emotion: 0 }, { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok' });
+async function testVolumeZeroDoesNotMuteOriginalAndRestoresImmediately() {
+  const h = makeHarness(
+    { volume: 0, voiceEnabled: true, muteOriginal: true, rate: 1.05, emotion: 2 },
+    { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok' },
+    { videoMuted: false }
+  );
+  await flush();
+  assert.strictEqual(h.video.muted, false, 'voice volume 0 must not mute the original audio');
+
+  h.changeStorage({ volume: { oldValue: 0, newValue: 0.5 } });
+  assert.strictEqual(h.video.muted, true, 'volume >0 + muteOriginal must mute original immediately');
+
+  h.changeStorage({ volume: { oldValue: 0.5, newValue: 0 } });
+  assert.strictEqual(h.video.muted, false, 'volume 0 must restore original immediately');
+
+  h.changeStorage({ volume: { oldValue: 0, newValue: 0.2 } });
+  assert.strictEqual(h.video.muted, true, 'volume >0 must mute original again');
+}
+
+async function testNoBacklogBoostForNonLive() {
+  const h = makeHarness({ volume: 1, rate: 1.05, emotion: 0 }, { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok' });
   await flush();
   await h.nextPoll(h.state(2, [
     { id: 2, ru: 'Первый.', en: 'First.' },
@@ -219,10 +238,10 @@ async function testRateIsExactAndNoBacklogBoost() {
     { id: 4, ru: 'Третий.', en: 'Third.' }
   ]));
   assert.strictEqual(h.synthRequests.length, 1);
-  assert.strictEqual(h.synthRequests[0].message.body.rate, 1.5, '1.5× must not become 1.35/1.45');
+  assert.strictEqual(h.synthRequests[0].message.body.rate, 1.05, 'VOD/non-live must not apply live backlog boost');
   h.respondSynth(0);
   await flush();
-  // First queued phrase finishes -> the next one must still use exact 1.5×.
+  // First queued phrase finishes -> the next one must still use the selected rate.
   const firstAudio = FakeAudio.instances[0];
   firstAudio.onended && firstAudio.onended();
   const nextTimer = h.timers.findIndex((timer) => timer.ms === 60);
@@ -230,7 +249,41 @@ async function testRateIsExactAndNoBacklogBoost() {
   h.timers.splice(nextTimer, 1)[0].fn();
   await flush();
   assert.strictEqual(h.synthRequests.length, 2);
-  assert.strictEqual(h.synthRequests[1].message.body.rate, 1.5, 'no hidden backlog boost');
+  assert.strictEqual(h.synthRequests[1].message.body.rate, 1.05, 'no hidden backlog boost on non-live');
+}
+
+async function testLiveBacklogBoost() {
+  const initial = { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok' };
+  const h = makeHarness({ volume: 1, rate: 1.05, emotion: 0 }, initial, { live: true });
+  await flush();
+  await h.nextPoll(h.state(2, [
+    { id: 2, ru: 'Первый.', en: 'First.' },
+    { id: 3, ru: 'Второй.', en: 'Second.' },
+    { id: 4, ru: 'Третий.', en: 'Third.' }
+  ]));
+  // Queue max 2; one phrase is taken for playback, one remains waiting (backlog=1).
+  assert.strictEqual(h.synthRequests.length, 1);
+  assert.strictEqual(h.synthRequests[0].message.body.rate, 1.16, 'live backlog 1 => 1.05×1.1');
+
+  h.respondSynth(0);
+  await flush();
+  const firstAudio = FakeAudio.instances[0];
+  firstAudio.onended && firstAudio.onended();
+  const nextTimer = h.timers.findIndex((timer) => timer.ms === 60);
+  assert(nextTimer >= 0, 'speakNext timer expected');
+  h.timers.splice(nextTimer, 1)[0].fn();
+  await flush();
+  assert.strictEqual(h.synthRequests.length, 2);
+  assert.strictEqual(h.synthRequests[1].message.body.rate, 1.05, 'no waiting phrase => selected rate');
+
+  // The >=2 branch is covered directly: the popup queue itself is capped at 2,
+  // so with one current phrase only backlog 1 is reachable via a live poll.
+  const rate = h.sandbox.rulvLiveCatchupRate;
+  assert.strictEqual(typeof rate, 'function', 'live catch-up helper should be testable');
+  assert.ok(Math.abs(rate(1.05, 1, true, 1.5) - 1.155) < 1e-9);
+  assert.ok(Math.abs(rate(1.05, 2, true, 1.5) - 1.26) < 1e-9);
+  assert.strictEqual(rate(1.45, 2, true, 1.5), 1.5, 'backlog boost must cap at MAX_RATE');
+  assert.strictEqual(rate(1.05, 2, false, 1.5), 1.05, 'no boost outside live');
 }
 
 async function testRateClampAndFallback() {
@@ -243,7 +296,9 @@ async function testRateClampAndFallback() {
 
 (async () => {
   await testVolumeZeroAndImmediateChange();
-  await testRateIsExactAndNoBacklogBoost();
+  await testVolumeZeroDoesNotMuteOriginalAndRestoresImmediately();
+  await testNoBacklogBoostForNonLive();
+  await testLiveBacklogBoost();
   await testRateClampAndFallback();
   console.log('OK: content.js stage 0 tests passed');
 })().catch((error) => {

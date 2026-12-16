@@ -5,6 +5,15 @@
  * asks the local Silero v5.6 TTS server for expressive 48 kHz speech for every
  * new Russian phrase. The returned WAV is played from a Blob URL.
  */
+
+// Pure helper: live streams only. A non-zero `backlog` is the number of
+// phrases still waiting *after* the current phrase was taken from the queue.
+function rulvLiveCatchupRate(baseRate, backlog, live, maxRate) {
+  if (!live || backlog <= 0) return baseRate;
+  const factor = backlog >= 2 ? 1.2 : 1.1;
+  return Math.min(maxRate, baseRate * factor);
+}
+
 (() => {
   'use strict';
 
@@ -213,9 +222,9 @@
 
     speaking = true;
     const generation = speechGeneration;
-    // Use exactly the selected speed (0.8–1.5×). The old hidden backlog boost
-    // could exceed the value shown in the popup.
-    const rate = currentRate();
+    // On a live stream only, catch up when more phrases are already waiting
+    // behind this one. VOD uses playbackRate alignment instead (no boost).
+    const rate = rulvLiveCatchupRate(currentRate(), speechQueue.length, isLivePage(), MAX_RATE);
 
     const request = {
       type: 'synthesize',
@@ -290,7 +299,7 @@
   function applyMute() {
     const video = getVideo();
     if (!video) return;
-    const wantMuted = isTargetPage() && settings.voiceEnabled && settings.muteOriginal;
+    const wantMuted = isTargetPage() && settings.voiceEnabled && settings.muteOriginal && currentVolume() > 0;
     if (wantMuted) {
       if (!mutedByUs) {
         originalMuted = video.muted;
@@ -506,6 +515,8 @@
       lastSpokenId = lastSeq === null ? 0 : lastSeq;
       speakNext();
     }
+    // Called for every settings change, including volume 0↔>0, so the
+    // original audio is unmuted at volume 0 and muted again when voice returns.
     applyMute();
     renderOverlay();
     if (settings.voiceEnabled && volumeNow > 0) speakNext();
