@@ -64,6 +64,27 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
   let bridgeMode = '';
   let notice = '';
   let pageMode = ''; // 'live' | 'vod'
+  let pageAudioContext = null;
+  let pageOriginalGain = null;
+  let pagePcmNode = null;
+  let pagePcmSink = null;
+  let pageAudioSource = null;
+  let pageAudioSourceVideo = null;
+  const pageMediaSources = new WeakMap();
+  let pageAudioAttached = false;
+  let pageAudioStarting = false;
+  let pageAudioArmed = false;
+  let pageAudioFailures = 0;
+  let pageAudioHint = '';
+  let pageCaptureVideoId = '';
+  let pageOriginalMuted = false;
+  let pageUserVolume = 1;
+  let pageUserMuted = false;
+  let pagePcmChunk = new Int16Array(8000);
+  let pagePcmFill = 0;
+  let pagePcmConnected = false;
+  let pageHlsFallback = false;
+  let engineStoppedByUser = false;
   let vodVideoId = null;
   let vodSegments = [];
   let vodRecords = new Map();
@@ -91,6 +112,7 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
   }
 
   function isTargetPage() {
+    if (pageMode === 'page') return true;
     try {
       const videoId = currentVideoId();
       const target = bridgeVideoId === null ? FALLBACK_VIDEO_ID : bridgeVideoId;
@@ -141,11 +163,25 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
   }
 
   function renderOverlay() {
-    if (!settings.translateVod && !isLivePage()) {
+    if (pageMode === 'page' && pageAudioHint) {
+      if (!settings.showSubtitles) {
+        if (overlay) overlay.classList.add('rulv-hidden');
+        return;
+      }
+      if (!ensureOverlay()) return;
+      ruEl.textContent = pageAudioHint;
+      enEl.textContent = '';
+      enEl.style.display = 'none';
+      overlay.classList.remove('rulv-hidden');
+      attachOverlay();
+      return;
+    }
+    if (!settings.translateVod && !isLivePage() && pageMode !== 'page') {
       if (overlay) overlay.classList.add('rulv-hidden');
       return;
     }
-    if (notice && settings.showSubtitles && currentVideoId() && (isLivePage() || isTargetPage())) {
+    if (notice && settings.showSubtitles && (pageMode === 'page' || currentVideoId())
+        && (isLivePage() || isTargetPage())) {
       if (!ensureOverlay()) return;
       ruEl.textContent = notice;
       enEl.textContent = '';
@@ -210,15 +246,16 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
     speechGeneration++;
     speaking = false;
     cleanupAudio();
+    refreshPageGain();
   }
 
   function fallbackSystemVoice(text, generation) {
     // Emergency fallback only: if the local neural TTS is unreachable, keep
     // the captions usable with the browser's built-in Russian voice.
     try {
-      if (!window.speechSynthesis) { speaking = false; return; }
+      if (!window.speechSynthesis) { speaking = false; refreshPageGain(); return; }
       const volume = currentVolume();
-      if (volume <= 0) { speaking = false; return; }
+      if (volume <= 0) { speaking = false; refreshPageGain(); return; }
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.lang = 'ru-RU';
       utterance.rate = currentRate();
@@ -230,17 +267,20 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
       utterance.onend = () => {
         if (generation !== speechGeneration) return;
         speaking = false;
+        refreshPageGain();
         setTimeout(speakNext, 80);
       };
       utterance.onerror = () => {
         if (generation !== speechGeneration) return;
         speaking = false;
+        refreshPageGain();
         setTimeout(speakNext, 100);
       };
       window.speechSynthesis.speak(utterance);
     } catch (error) {
       console.warn('[RU Live Voice] fallback voice failed:', error);
       speaking = false;
+      refreshPageGain();
     }
   }
 
@@ -250,6 +290,7 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
     if (!next || !next.ru) return;
 
     speaking = true;
+    refreshPageGain();
     const generation = speechGeneration;
     // On a live stream only, catch up when more phrases are already waiting
     // behind this one. VOD uses playbackRate alignment instead (no boost).
@@ -272,6 +313,7 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
         if (currentVolume() <= 0) {
           // Volume was set to zero while the TTS request was in flight.
           speaking = false;
+          refreshPageGain();
           return;
         }
         if (lastError || !response || !response.ok || !response.audio) {
@@ -291,6 +333,7 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
             if (generation !== speechGeneration) return;
             cleanupAudio();
             speaking = false;
+            refreshPageGain();
             setTimeout(speakNext, 60);
           };
           audio.onended = finish;
@@ -313,6 +356,7 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
           if (generation !== speechGeneration) return;
           console.warn('[RU Live Voice] could not start neural audio:', error);
           speaking = false;
+          refreshPageGain();
           setTimeout(speakNext, 100);
         }
       });
@@ -407,9 +451,18 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
     video.addEventListener('seeked', onVideoSeeked);
     video.addEventListener('pause', onVideoPause);
     video.addEventListener('play', onVideoPlay);
+    video.addEventListener('volumechange', onVideoVolumeChange);
   }
 
   function onVideoSeeked() {
+    if (pageMode === 'page') {
+      resetPagePhrase();
+      speechQueue = [];
+      stopSpeech();
+      latest = null;
+      renderOverlay();
+      return;
+    }
     if (pageMode !== 'vod') return;
     stopVodActive(true);
     clearVodRecords(false);
@@ -421,11 +474,21 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
   }
 
   function onVideoPause() {
+    if (pageMode === 'page') {
+      resetPagePhrase();
+      speechQueue = [];
+      stopSpeech();
+      return;
+    }
     if (pageMode !== 'vod' || !vodActive) return;
     try { vodActive.audio.pause(); } catch (_) {}
   }
 
   function onVideoPlay() {
+    if (pageMode === 'page') {
+      void ensurePageAudio();
+      return;
+    }
     if (pageMode !== 'vod' || !vodActive || !settings.voiceEnabled) return;
     playVodAudio(vodActive.audio);
   }
@@ -725,12 +788,307 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
     vodTick();
   }
 
+  // ---------- in-page audio capture (page mode) -------------------------
+
+  function sendPagePcmMessage(body) {
+    try {
+      chrome.runtime.sendMessage({ type: 'pagePcm', body }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch (_) {}
+  }
+
+  function resetPagePcmBuffer() {
+    pagePcmChunk = new Int16Array(8000);
+    pagePcmFill = 0;
+  }
+
+  function resetPagePhrase() {
+    resetPagePcmBuffer();
+    if (pageMode !== 'page') return;
+    const videoId = currentVideoId();
+    if (!videoId) return;
+    const video = getVideo();
+    const t = video ? Number(video.currentTime) || 0 : 0;
+    sendPagePcmMessage({ videoId, t, reset: true });
+  }
+
+  function pageInt16ToBase64(samples) {
+    const bytes = new Uint8Array(samples.buffer);
+    let binary = '';
+    const step = 0x8000;
+    for (let i = 0; i < bytes.length; i += step) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    }
+    return btoa(binary);
+  }
+
+  function sendPageChunk(samples) {
+    if (pageMode !== 'page' || !pageAudioArmed) return;
+    const videoId = currentVideoId();
+    const video = getVideo();
+    if (!videoId || !video || video.paused) return;
+    sendPagePcmMessage({
+      videoId,
+      t: Number(video.currentTime) || 0,
+      pcm: pageInt16ToBase64(samples)
+    });
+  }
+
+  function resampleTo16k(input, inputRate) {
+    if (inputRate === 16000) return input;
+    const ratio = inputRate / 16000;
+    const length = Math.max(1, Math.floor(input.length / ratio));
+    const output = new Float32Array(length);
+    for (let i = 0; i < length; i++) {
+      output[i] = input[Math.min(input.length - 1, Math.floor(i * ratio))];
+    }
+    return output;
+  }
+
+  function pageAddAudioBlock(block) {
+    if (pageMode !== 'page' || !pageAudioArmed) return;
+    const video = getVideo();
+    if (!video || video.paused) return;
+    const samples = resampleTo16k(block, pageAudioContext.sampleRate);
+    let offset = 0;
+    while (offset < samples.length) {
+      const take = Math.min(pagePcmChunk.length - pagePcmFill, samples.length - offset);
+      for (let i = 0; i < take; i++) {
+        let value = samples[offset + i];
+        if (!Number.isFinite(value)) value = 0;
+        value = Math.max(-1, Math.min(1, value));
+        pagePcmChunk[pagePcmFill + i] = value < 0
+          ? Math.round(value * 0x8000)
+          : Math.round(value * 0x7fff);
+      }
+      pagePcmFill += take;
+      offset += take;
+      if (pagePcmFill === pagePcmChunk.length) {
+        const chunk = pagePcmChunk;
+        pagePcmChunk = new Int16Array(8000);
+        pagePcmFill = 0;
+        sendPageChunk(chunk);
+      }
+    }
+  }
+
+  async function setupPagePcmNode(ctx) {
+    if (pagePcmNode) return;
+    let node = null;
+    if (ctx.audioWorklet && typeof AudioWorkletNode === 'function') {
+      try {
+        await ctx.audioWorklet.addModule(chrome.runtime.getURL('pcm-worklet.js'));
+        node = new AudioWorkletNode(ctx, 'rulv-pcm', {
+          numberOfInputs: 1, numberOfOutputs: 1,
+          channelCount: 1, channelCountMode: 'explicit'
+        });
+        node.port.onmessage = (event) => {
+          if (event.data) pageAddAudioBlock(event.data);
+        };
+      } catch (error) {
+        console.warn('[RU Live Voice] AudioWorklet unavailable, using ScriptProcessor:', error);
+        node = null;
+      }
+    }
+    if (!node) {
+      node = ctx.createScriptProcessor(4096, 1, 1);
+      node.onaudioprocess = (event) => {
+        const input = event.inputBuffer.getChannelData(0);
+        pageAddAudioBlock(new Float32Array(input));
+      };
+    }
+    node.connect(pagePcmSink);
+    pagePcmNode = node;
+  }
+
+  function armPageAudio(video) {
+    pageUserVolume = Math.min(1, Math.max(0, Number(video.volume)));
+    pageUserMuted = !!video.muted;
+    if (video.volume !== 1) video.volume = 1;
+    if (video.muted) video.muted = false;
+    pageAudioSourceVideo = video;
+    pageAudioArmed = true;
+    refreshPageGain();
+  }
+
+  function refreshPageGain() {
+    if (!pageOriginalGain) return;
+    if (pageMode !== 'page' || !pageAudioArmed) {
+      pageOriginalGain.gain.value = 1;
+      return;
+    }
+    const base = pageUserMuted ? 0 : pageUserVolume;
+    const duck = (speaking && settings.voiceEnabled && settings.muteOriginal && currentVolume() > 0)
+      ? 0.15 : 1;
+    pageOriginalGain.gain.value = base * duck;
+  }
+
+  function onVideoVolumeChange() {
+    if (pageMode !== 'page' || !pageAudioArmed) return;
+    const video = pageAudioSourceVideo;
+    if (!video) return;
+    if (Math.abs(video.volume - 1) < 0.0001 && !video.muted) return;
+    pageUserVolume = Math.min(1, Math.max(0, Number(video.volume) || 0));
+    pageUserMuted = !!video.muted;
+    if (video.volume !== 1) video.volume = 1;
+    if (video.muted) video.muted = false;
+    refreshPageGain();
+  }
+
+  async function ensurePageAudio() {
+    if (pageMode !== 'page' || pageAudioStarting) return false;
+    const video = getVideo();
+    if (!video || video.paused || video.ended) return false;
+    hookVideo(video);
+    if (pageAudioAttached && pageAudioContext && pageAudioContext.state === 'running'
+        && pageAudioSourceVideo === video) {
+      if (!pageAudioArmed) armPageAudio(video);
+      return true;
+    }
+    pageAudioStarting = true;
+    try {
+      if (!pageAudioContext) {
+        const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextCtor || typeof AudioContextCtor.prototype.createMediaElementSource !== 'function') {
+          pageHlsFallback = true;
+          leavePageMode(true);
+          return false;
+        }
+        try {
+          pageAudioContext = new AudioContextCtor({ sampleRate: 16000 });
+        } catch (_) {
+          pageAudioContext = new AudioContextCtor();
+        }
+      }
+      if (pageAudioContext.state !== 'running') {
+        try { await pageAudioContext.resume(); } catch (_) {}
+      }
+      if (pageAudioContext.state !== 'running') {
+        pageAudioFailures += 1;
+        pageAudioHint = 'Нажмите на видео, чтобы включить перевод звука';
+        renderOverlay();
+        if (pageAudioFailures >= 20) {
+          pageAudioFailures = 0;
+          pageHlsFallback = true;
+          pageAudioHint = '';
+          leavePageMode(true);
+        }
+        return false;
+      }
+      if (!pageOriginalGain) {
+        pageOriginalGain = pageAudioContext.createGain();
+        pageOriginalGain.gain.value = 1;
+        pageOriginalGain.connect(pageAudioContext.destination);
+        pagePcmSink = pageAudioContext.createGain();
+        pagePcmSink.gain.value = 0;
+        pagePcmSink.connect(pageAudioContext.destination);
+      }
+      if (!pagePcmNode) await setupPagePcmNode(pageAudioContext);
+      let source = pageMediaSources.get(video);
+      if (!source) {
+        source = pageAudioContext.createMediaElementSource(video);
+        pageMediaSources.set(video, source);
+      }
+      if (pageAudioSource !== source) {
+        if (pageAudioSource) {
+          try { pageAudioSource.disconnect(); } catch (_) {}
+        }
+        source.connect(pageOriginalGain);
+        source.connect(pagePcmNode);
+        pageAudioSource = source;
+      }
+      pageAudioAttached = true;
+      pageAudioSourceVideo = video;
+      pageAudioFailures = 0;
+      pageAudioHint = '';
+      armPageAudio(video);
+      renderOverlay();
+      return true;
+    } catch (error) {
+      console.warn('[RU Live Voice] page audio capture failed:', error);
+      pageAudioFailures += 1;
+      pageAudioHint = 'Нажмите на видео, чтобы включить перевод звука';
+      renderOverlay();
+      return false;
+    } finally {
+      pageAudioStarting = false;
+    }
+  }
+
+  function disarmPageAudio() {
+    if (!pageAudioArmed) return;
+    const video = pageAudioSourceVideo;
+    if (video) {
+      video.volume = pageUserVolume;
+      video.muted = pageUserMuted;
+    }
+    pageAudioArmed = false;
+    if (pageOriginalGain) pageOriginalGain.gain.value = 1;
+  }
+
+  function enterPageMode() {
+    if (pageMode === 'vod') leaveVodMode();
+    if (pageMode === 'live') {
+      speechQueue = [];
+      stopSpeech();
+    }
+    if (pageMode === 'page') return;
+    releaseLiveOriginalMute();
+    speechQueue = [];
+    stopSpeech();
+    latest = null;
+    wasTarget = false;
+    pauseHandled = false;
+    lastSeq = null;
+    lastSpokenId = 0;
+    pageMode = 'page';
+    pageCaptureVideoId = currentVideoId();
+    resetPagePcmBuffer();
+    void ensurePageAudio();
+    renderOverlay();
+  }
+
+  function leavePageMode(sendStop) {
+    if (pageMode !== 'page') return;
+    speechQueue = [];
+    stopSpeech();
+    latest = null;
+    wasTarget = false;
+    pauseHandled = false;
+    lastSeq = null;
+    lastSpokenId = 0;
+    pageAudioHint = '';
+    resetPagePcmBuffer();
+    if (sendStop) sendPagePcmMessage({ stop: true });
+    disarmPageAudio();
+    pageCaptureVideoId = '';
+    pageMode = '';
+    if (overlay) overlay.classList.add('rulv-hidden');
+  }
+
+  function syncPageCaptureMode() {
+    if (engineStoppedByUser) return;
+    const live = isLivePage();
+    const videoId = currentVideoId();
+    if (pageMode === 'page' && pageCaptureVideoId && videoId
+        && videoId !== pageCaptureVideoId) {
+      leavePageMode(true);
+    }
+    if (live && !pageHlsFallback && pageMode !== 'page') {
+      enterPageMode();
+    }
+    if (pageMode === 'page') {
+      void ensurePageAudio();
+    }
+  }
+
   // ---------- original audio ducking ------------------------------------
 
   function applyMute() {
     const video = getVideo();
     if (!video) return;
-    if (pageMode === 'vod') return;
+    if (pageMode === 'vod' || pageMode === 'page') return;
     const wantMuted = isTargetPage() && settings.voiceEnabled && settings.muteOriginal && currentVolume() > 0;
     if (wantMuted) {
       if (!mutedByUs) {
@@ -766,6 +1124,13 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
   function pollInfo() {
     const info = { watch: '', focus: false, alive: false, live: false, t: null, paused: true, vod: false };
     try {
+      if (pageMode === 'page' || (isLivePage() && !pageHlsFallback)) {
+        const playing = !isVideoPaused();
+        info.alive = playing;
+        info.live = playing;
+        info.paused = !playing;
+        return info;
+      }
       const id = currentVideoId();
       if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return info;
       const playing = !isVideoPaused();
@@ -813,18 +1178,31 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
 
   function onState(state) {
     if (!state || typeof state.seq !== 'number') return;
+    // A live page already uses in-page capture before the engine has seen the
+    // first PCM chunk and switched its state to 'page'. Ignore the old live
+    // snapshot until then; the page state takes over on the following poll.
+    if (state.mode !== 'page' && pageMode === 'page' && !pageHlsFallback) return;
     if (typeof state.videoId === 'string') {
       if (state.videoId !== bridgeVideoId) bridgeMode = '';
       bridgeVideoId = state.videoId;
     }
-    if (state.mode === 'live' || state.mode === 'vod') bridgeMode = state.mode;
+    if (state.mode === 'live' || state.mode === 'vod' || state.mode === 'page') {
+      bridgeMode = state.mode;
+    }
 
     if (state.mode === 'vod') {
       onVodState(state);
       return;
     }
-    if (pageMode === 'vod') leaveVodMode();
-    pageMode = 'live';
+    if (state.mode === 'page') {
+      if (state.videoId && currentVideoId() && state.videoId !== currentVideoId()) return;
+      if (pageMode !== 'page') enterPageMode();
+      if (pageMode !== 'page') return;
+    } else {
+      if (pageMode === 'vod') leaveVodMode();
+      if (pageMode === 'page') leavePageMode(true);
+      pageMode = 'live';
+    }
 
     if (!isTargetPage()) {
       if (wasTarget) {
@@ -897,14 +1275,33 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
   }
 
   async function pollState() {
+    syncPageCaptureMode();
     const response = await sendGetState();
     if (response && response.ok && response.state) {
+      engineStoppedByUser = false;
       const st = response.state;
       // Short hint until the first phrase of this stream arrives.
       notice = (isTargetPage() && !(st.segments && st.segments.length) && st.level !== 'ok')
         ? 'RU Live Voice: ' + (st.status || 'подключаюсь…') : '';
       onState(st);
     } else {
+      if (response && response.stoppedByUser) {
+        engineStoppedByUser = true;
+        notice = '';
+        speechQueue = [];
+        stopSpeech();
+        latest = null;
+        lastSeq = null;
+        lastSpokenId = 0;
+        wasTarget = false;
+        pauseHandled = false;
+        if (pageMode === 'vod') leaveVodMode();
+        else if (pageMode === 'page') leavePageMode(false);
+        if (overlay) overlay.classList.add('rulv-hidden');
+        renderOverlay();
+        setTimeout(pollState, POLL_MS);
+        return;
+      }
       const engine = response && response.engine;
       if (engine && engine.ok && (engine.starting || engine.running)) {
         notice = 'RU Live Voice: запускаю переводчик… (первый запуск — до минуты)';
@@ -957,6 +1354,24 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
     settings = clampSettings(next);
     const volumeNow = currentVolume();
 
+    if (pageMode === 'page') {
+      if (currentAudio) {
+        try { currentAudio.volume = volumeNow; } catch (_) {}
+      }
+      if (Number(previous.volume) > 0 && volumeNow <= 0) speechQueue = [];
+      if (previous.voiceEnabled && !settings.voiceEnabled) {
+        speechQueue = [];
+        stopSpeech();
+      } else if (!previous.voiceEnabled && settings.voiceEnabled) {
+        lastSpokenId = lastSeq === null ? 0 : lastSeq;
+        speakNext();
+      }
+      refreshPageGain();
+      renderOverlay();
+      if (settings.voiceEnabled && volumeNow > 0) speakNext();
+      return;
+    }
+
     if (pageMode === 'vod') {
       if (vodActive) {
         try { vodActive.audio.volume = volumeNow; } catch (_) {}
@@ -1002,6 +1417,10 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
     attachOverlay();
     renderOverlay();
   });
+
+  document.addEventListener('click', () => {
+    if (pageMode === 'page') void ensurePageAudio();
+  }, true);
 
   window.addEventListener('pagehide', () => {
     speechQueue = [];

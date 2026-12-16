@@ -90,12 +90,12 @@
         <p>Расширение — только пульт и плеер. Сам перевод делает локальный движок из четырёх шагов.</p>
       </div>
       <div class="pipeline">
-        <div class="pipe-step"><span class="num">01</span><div><strong>Захват звука видео</strong><p><code>yt-dlp</code> получает аудиопоток YouTube в высоком качестве, <code>ffmpeg</code> превращает его в PCM 16 кГц.</p></div><span class="tag local">локально</span></div>
+        <div class="pipe-step"><span class="num">01</span><div><strong>Захват звука видео</strong><p>В прямом эфире звук берётся прямо из <code>&lt;video&gt;</code> на странице (AudioContext, PCM 16 кГц). Для обычных видео <code>yt-dlp</code> получает аудиопоток YouTube; если YouTube его ограничил, расширение переключается на звук страницы.</p></div><span class="tag local">локально</span></div>
         <div class="pipe-step"><span class="num">02</span><div><strong>Распознавание английской речи</strong><p>Нейросеть <strong>SenseVoice</strong> (sherpa-onnx, int8) переводит звук в текст небольшими фразами по 1–5 секунд.</p></div><span class="tag local">локально</span></div>
         <div class="pipe-step"><span class="num">03</span><div><strong>Перевод текста на русский</strong><p>Текст уходит в публичный веб-эндпоинт перевода Google <code>clients5.google.com</code>; резервный сервис — MyMemory.</p></div><span class="tag cloud">интернет</span></div>
         <div class="pipe-step"><span class="num">04</span><div><strong>Нейроголос и субтитры</strong><p><strong>Silero v5.6</strong> (ONNX, 48 кГц) синтезирует речь за доли секунды. Расширение проигрывает WAV и рисует текст поверх видео.</p></div><span class="tag local">локально</span></div>
       </div>
-      <p class="note">В прямом эфире голос звучит примерно через 10–15 секунд после английской фразы. В обычном видео движок переводит заранее и запускает фразу по таймлайну; пауза, продолжение и перемотка учитываются. Имена и термины иногда распознаются с ошибками.</p>
+      <p class="note">В прямом эфире голос звучит примерно через 10–15 секунд после английской фразы. В обычном видео движок переводит заранее и запускает фразу по таймлайну; если yt-dlp заблокирован, звук берётся со страницы и голос идёт с обычной задержкой распознавания. Пауза и перемотка учитываются. Имена и термины иногда распознаются с ошибками.</p>
     </section>
 
     <section class="section alt">
@@ -112,7 +112,7 @@
             <li>Изолированный Python 3.11 + нужные библиотеки</li>
             <li>Модель распознавания речи SenseVoice (≈ 230 МБ)</li>
             <li>Нейроголос Silero v5.6 RU (≈ 300 МБ)</li>
-            <li>ffmpeg, yt-dlp, ярлыки запуска на рабочем столе</li>
+        <li>ffmpeg, yt-dlp, yt-dlp-ejs, Deno 2.9.9, ярлыки запуска на рабочем столе</li>
           </ul>
         </div>
         <div class="panel warning-panel">

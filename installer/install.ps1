@@ -199,6 +199,21 @@ if (-not $SkipBackend) {
     }
     if (-not (Test-Path -LiteralPath $uv)) { Fail 'uv.exe не найден.' }
 
+    # Deno is the JS runtime used by yt-dlp to solve YouTube's JS challenges.
+    $deno = Join-Path $binDir 'deno.exe'
+    if (-not (Test-Path -LiteralPath $deno)) {
+        $denoZip = Join-Path $binDir 'deno.zip'
+        Get-RemoteFile -Url 'https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip' -Target $denoZip -ExpectedSize 44360302 -ExpectedSha256 'efdeb5d780faba02b4af2dddaaae6b360c188f97f0e43774df56e0240b7aeade' -Label 'Deno 2.9.9 (JS-runtime для YouTube)'
+        $denoExtract = Join-Path $binDir 'deno_extract'
+        if (Test-Path -LiteralPath $denoExtract) { Remove-Item -LiteralPath $denoExtract -Recurse -Force }
+        Expand-Archive -LiteralPath $denoZip -DestinationPath $denoExtract -Force
+        $foundDeno = Get-ChildItem -LiteralPath $denoExtract -Recurse -Filter 'deno.exe' | Select-Object -First 1
+        if ($foundDeno -eq $null) { Fail 'В архиве Deno не найден deno.exe' }
+        Copy-Item -LiteralPath $foundDeno.FullName -Destination $deno -Force
+        Remove-Item -LiteralPath $denoExtract -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $denoZip -Force -ErrorAction SilentlyContinue
+    }
+
     # Put both the managed Python and the virtualenv under our own directory.
     $env:UV_PYTHON_INSTALL_DIR = Join-Path $InstallDir 'runtime\python'
     $env:UV_LINK_MODE = 'copy'
@@ -213,7 +228,7 @@ if (-not $SkipBackend) {
     if (-not (Test-Path -LiteralPath $venvPy)) { Fail 'Не удалось создать Python-окружение (venv).' }
 
     $req = Join-Path $appDir 'requirements.txt'
-    Say '  устанавливаю зависимости (sherpa-onnx, onnxruntime, numpy, soundfile, yt-dlp, ffmpeg)…' 'Yellow'
+    Say '  устанавливаю зависимости (sherpa-onnx, onnxruntime, numpy, soundfile, yt-dlp, yt-dlp-ejs, ffmpeg)…' 'Yellow'
     Say '  это может занять 2–6 минут в зависимости от интернета.' 'DarkGray'
     $code = Invoke-Native $uv @('pip', 'install', '--python', $venvPy, '--link-mode', 'copy', '-r', $req)
     Say '  зависимости установлены.' 'Green'

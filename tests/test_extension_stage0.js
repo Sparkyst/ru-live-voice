@@ -52,7 +52,7 @@ function inputMin(id) {
   return match ? match[1] : null;
 }
 
-function makePopup(stored) {
+function makePopup(stored, fetchImpl) {
   const els = {};
   for (const match of html.matchAll(/\bid="([^"]+)"/g)) els[match[1]] = new FakeElement('div');
   const store = { ...stored };
@@ -81,7 +81,7 @@ function makePopup(stored) {
     chrome,
     Audio: AudioStub,
     URLSearchParams,
-    fetch: () => new Promise(() => {}),
+    fetch: typeof fetchImpl === 'function' ? fetchImpl : (() => new Promise(() => {})),
     setTimeout,
     clearTimeout,
     setInterval: () => 0,
@@ -160,5 +160,21 @@ function testPopup() {
   assert.strictEqual(popup.els.translateVod.checked, false, 'saved VOD toggle is restored');
 }
 
-testPopup();
-console.log('OK: popup stage 0 tests passed');
+async function testStoppedByUserPopup() {
+  const popup = makePopup({ engineStoppedByUser: true },
+    () => Promise.reject(new Error('offline')));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.strictEqual(popup.els.status.textContent,
+    'Переводчик выключен. Нажмите «Запустить переводчик», чтобы включить снова');
+  assert.strictEqual(popup.els.engineStart.hidden, false);
+  assert.strictEqual(popup.els.engineStop.hidden, true);
+}
+
+(async () => {
+  testPopup();
+  await testStoppedByUserPopup();
+  console.log('OK: popup stage 0 tests passed');
+})().catch((error) => {
+  console.error(error && error.stack || error);
+  process.exitCode = 1;
+});

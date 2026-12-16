@@ -8,6 +8,7 @@ SenseVoice recognizer (sherpa-onnx) -> Google translate web endpoint
 from __future__ import annotations
 
 import array
+import base64
 import json
 import math
 import os
@@ -85,6 +86,9 @@ MAX_HISTORY = 24
 VOD_LOOKAHEAD_SEC = float(os.environ.get('RULIVE_VOD_LOOKAHEAD', '75'))
 VOD_MAX_SEGMENTS = 600
 YTDLP_BOT_CHECK = 'ytdlp_bot_check'
+YTDLP_BACKOFF_SECONDS = (5, 15, 45, 120, 300)
+YOUTUBE_BOT_MESSAGE = ('YouTube временно заблокировал загрузку звука (проверка на бота). '
+                       'Выключите VPN или подождите — либо включите перевод звука вкладки')
 USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
               '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
 STOP = threading.Event()
@@ -94,7 +98,50 @@ def log(*a):
     print(datetime.now().strftime('[%H:%M:%S]'), *a, flush=True)
 
 
+def ytdlp_backoff_delay(failures):
+    """5 -> 15 -> 45 -> 120 -> 300 seconds for consecutive failures."""
+    return YTDLP_BACKOFF_SECONDS[min(max(int(failures), 1) - 1,
+                                     len(YTDLP_BACKOFF_SECONDS) - 1)]
+
+
 YTDLP_CMD = [sys.executable, '-m', 'yt_dlp']
+
+
+class YtdlpBlocked(RuntimeError):
+    """yt-dlp hit YouTube's 'Sign in to confirm you're not a bot' challenge."""
+
+
+def resolve_deno():
+    """Return the bundled Deno executable path if it is installed."""
+    configured = os.environ.get('RULIVE_DENO', '').strip()
+    if configured and Path(configured).is_file():
+        return configured
+    exe = 'deno.exe' if os.name == 'nt' else 'deno'
+    for candidate in (HOME_DIR / 'bin' / exe, APP_DIR / 'bin' / exe):
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which('deno') or ''
+
+
+def configured_cookies_from_browser():
+    """Optional, off by default: config.json or RULIVE_COOKIES_FROM_BROWSER."""
+    raw = os.environ.get('RULIVE_COOKIES_FROM_BROWSER')
+    if raw is None:
+        raw = CONFIG.get('cookies_from_browser', '')
+    if isinstance(raw, bool):
+        return 'chrome' if raw else ''
+    return str(raw or '').strip()
+
+
+def ytdlp_extra_args():
+    args = []
+    deno = resolve_deno()
+    if deno:
+        args += ['--js-runtimes', 'deno:' + deno]
+    cookies = configured_cookies_from_browser()
+    if cookies:
+        args += ['--cookies-from-browser', cookies]
+    return args
 
 
 def resolve_ffmpeg() -> str:
@@ -157,7 +204,18 @@ class State:
         with self.lock:
             self.mode = mode
 
-    def add(self, en, ru, seconds, latency):
+    def begin_page(self, video_id, fallback=False):
+        with self.lock:
+            self.segments = []
+            self.video_id = video_id
+            self.last_segment_at = None
+            self.status = ('YouTube ограничил загрузку — перевожу звук со страницы '
+                           '(голос с задержкой)' if fallback else
+                           'Слушаю звук страницы • русский перевод идёт')
+            self.level = 'ok'
+            self.mode = 'page'
+
+    def add(self, en, ru, seconds, latency, start=None):
         with self.lock:
             self.seq += 1
             item = {
@@ -168,6 +226,8 @@ class State:
                 'sec': round(seconds, 1),
                 'latency': round(latency, 1),
             }
+            if start is not None:
+                item['start'] = round(float(start), 2)
             self.segments.append(item)
             if len(self.segments) > MAX_HISTORY:
                 self.segments = self.segments[-MAX_HISTORY:]
@@ -310,6 +370,103 @@ class VodState:
             return self.processed_until, self.playhead
 
 
+class PageStream:
+    """Blocking PCM stream with a media timestamp for every 20 ms frame."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.buffer = bytearray()
+        self.frame_times = deque()
+        self.closed = False
+
+    def write(self, data, t_end):
+        count = len(data) // FRAME_BYTES
+        if count <= 0:
+            return True
+        usable = data[:count * FRAME_BYTES]
+        base = float(t_end) - count * 0.020
+        with self.cond:
+            if self.closed:
+                return False
+            self.buffer.extend(usable)
+            for k in range(count):
+                self.frame_times.append(base + k * 0.020)
+            self.cond.notify_all()
+            return True
+
+    def close(self):
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+
+    def read_frame(self):
+        with self.cond:
+            while (len(self.buffer) < FRAME_BYTES and not self.closed
+                   and not STOP.is_set()):
+                self.cond.wait(0.5)
+            if len(self.buffer) >= FRAME_BYTES:
+                out = bytes(self.buffer[:FRAME_BYTES])
+                del self.buffer[:FRAME_BYTES]
+                return out, self.frame_times.popleft()
+            return b'', None
+
+
+class PageController:
+    """Owns the current page-capture stream and wakes the page reader."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.cond = threading.Condition(self.lock)
+        self.stream = None
+        self.gen = None
+        self.video_id = None
+        self.token = 0
+
+    def active(self):
+        with self.cond:
+            return self.stream is not None
+
+    def start(self, gen, video_id):
+        with self.cond:
+            self.token += 1
+            self.stream = PageStream()
+            self.gen = gen
+            self.video_id = video_id
+            self.cond.notify_all()
+            return self.token, self.stream
+
+    def write(self, data, t_end):
+        with self.cond:
+            stream = self.stream
+        return bool(stream and stream.write(data, t_end))
+
+    def reset(self):
+        with self.cond:
+            stream = self.stream
+            self.stream = None
+            self.cond.notify_all()
+        if stream is not None:
+            stream.close()
+
+    def stop(self):
+        with self.cond:
+            stream = self.stream
+            self.stream = None
+            self.gen = None
+            self.video_id = None
+            self.cond.notify_all()
+        if stream is not None:
+            stream.close()
+
+    def wait_session(self, after_token):
+        with self.cond:
+            while not STOP.is_set():
+                if self.stream is not None and self.token > after_token:
+                    return self.token, self.stream, self.gen
+                self.cond.wait(0.5)
+            return None
+
+
 class Target:
     """Which live stream to capture. Follows the active YouTube tab."""
 
@@ -363,11 +520,29 @@ class Target:
 
 STATE = State()
 VOD = VodState(VOD_LOOKAHEAD_SEC)
+PAGE_AUDIO = PageController()
 TARGET = Target(VIDEO_ID)
 
 # Started from the browser (native messaging): stop when nobody watches.
 AUTOSTOP_SEC = float(os.environ.get('RULIVE_AUTOSTOP_SEC') or 0)
 LAST_ALIVE = [time.time()]
+
+
+def enter_page_fallback(gen, video_id):
+    """VOD yt-dlp failed: stop it and ask the extension for page PCM instead."""
+    with TARGET.lock:
+        if TARGET.gen != gen:
+            return False
+        TARGET.gen += 1
+        proc = TARGET.proc
+        STATE.begin_page(video_id, fallback=True)
+    if proc is not None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    log('Switched to page audio capture after yt-dlp failure')
+    return True
 
 
 def autostop_watchdog():
@@ -620,6 +795,67 @@ def read_vod_audio(stream, items, gen, epoch, run_from):
     VOD.mark_processed(gen, epoch, run_from + frame_index * 0.020)
 
 
+def read_page_audio(stream, items, gen):
+    """Endpoint page-captured PCM; every phrase is stamped with video time."""
+    pre = deque(maxlen=PRE_ROLL_FRAMES)
+    seg = []
+    voiced = 0
+    silence = 0
+    speaking = False
+    start_time = 0.0
+    while not STOP.is_set():
+        frame, frame_time = stream.read_frame()
+        if not frame:
+            break
+        rms = pcm_rms(frame)
+        if not speaking:
+            pre.append((frame, frame_time))
+            if rms >= VOICE_START_RMS:
+                seg = list(pre)
+                voiced = 1
+                silence = 0
+                speaking = True
+                start_time = seg[0][1]
+            continue
+        seg.append((frame, frame_time))
+        if rms >= VOICE_START_RMS:
+            voiced += 1
+            silence = 0
+        else:
+            silence += 1
+        ending = silence >= SILENCE_END_FRAMES or len(seg) >= MAX_UTTERANCE_FRAMES
+        if ending:
+            if voiced >= MIN_VOICED_FRAMES:
+                pcm = b''.join(frame for frame, _ in seg)
+                item = {'pcm': pcm, 'cut_at': time.time(),
+                        'speech_started': time.time() - len(pcm) / 32000.0,
+                        'gen': gen, 'page': True,
+                        'start': start_time, 'end': frame_time + 0.020}
+                try:
+                    items.put(item, timeout=3)
+                except queue.Full:
+                    log('Processor backlog: dropping a page utterance')
+            speaking = False
+            seg = []
+            voiced = 0
+            silence = 0
+            pre.clear()
+    # A page stream ends on seek/reset or navigation: do not flush a partial
+    # interrupted phrase. Completed phrases are already queued.
+
+
+def page_capture_loop(items: queue.Queue):
+    last_token = 0
+    while not STOP.is_set():
+        session = PAGE_AUDIO.wait_session(last_token)
+        if not session:
+            return
+        last_token, stream, gen = session
+        log('Page audio capture started')
+        read_page_audio(stream, items, gen)
+        log('Page audio capture stopped (reset/stop)')
+
+
 def processor(items: queue.Queue, worker: SpeechWorker):
     while True:
         item = items.get()
@@ -658,6 +894,8 @@ def processor(items: queue.Queue, worker: SpeechWorker):
                 playhead = VOD.get_playhead()
                 ahead = max(0.0, STATE.vod_translated_end() - playhead)
                 STATE.set_status('Перевод готов на %d с вперёд' % int(round(ahead)), 'ok')
+            elif item.get('page'):
+                STATE.add(en, ru, seconds, now - item['speech_started'], start=item.get('start'))
             else:
                 STATE.add(en, ru, seconds, now - item['speech_started'])
             log('PROCESSING detail stt=%.2fs total=%.2fs' % (result.get('inferenceSeconds', 0), now - t0))
@@ -673,11 +911,20 @@ def stdout_probe(cmd, **kw):
 def get_audio_manifest(url):
     log('Resolving live audio manifest with yt-dlp')
     # 234 is YouTube's high-quality live audio-only HLS rendition (better for STT).
-    p = stdout_probe([*YTDLP_CMD, '-q', '--no-warnings', '--no-playlist', '-f', '234/bestaudio', '-g', url], timeout=120)
-    if p.returncode != 0:
-        raise RuntimeError((p.stderr or p.stdout or 'yt-dlp failed')[:1000])
+    p = stdout_probe([*YTDLP_CMD, '-q', '--no-warnings', '--no-playlist',
+                      *ytdlp_extra_args(), '-f', '234/bestaudio', '-g', url], timeout=120)
     urls = [line.strip() for line in p.stdout.splitlines() if line.strip().startswith('http')]
+    stderr = ' '.join((p.stderr or '').split())
+    if 'sign in to confirm' in stderr.lower():
+        log('yt-dlp stderr:', stderr[:300])
+        raise YtdlpBlocked(YOUTUBE_BOT_MESSAGE)
+    if p.returncode != 0:
+        if stderr:
+            log('yt-dlp stderr:', stderr[:300])
+        raise RuntimeError((stderr or p.stdout or 'yt-dlp failed')[:1000])
     if not urls:
+        if stderr:
+            log('yt-dlp stderr:', stderr[:300])
         raise RuntimeError('yt-dlp returned no audio manifest (broadcast may have ended)')
     return urls[0]
 
@@ -686,11 +933,19 @@ def get_vod_audio_manifest(url):
     """Resolve the best audio-only URL for a normal (recorded) YouTube video."""
     log('Resolving VOD audio manifest with yt-dlp')
     p = stdout_probe([*YTDLP_CMD, '-q', '--no-warnings', '--no-playlist',
-                      '-f', 'bestaudio', '-g', url], timeout=120)
-    if p.returncode != 0:
-        raise RuntimeError((p.stderr or p.stdout or 'yt-dlp failed')[:1000])
+                      *ytdlp_extra_args(), '-f', 'bestaudio', '-g', url], timeout=120)
     urls = [line.strip() for line in p.stdout.splitlines() if line.strip().startswith('http')]
+    stderr = ' '.join((p.stderr or '').split())
+    if 'sign in to confirm' in stderr.lower():
+        log('yt-dlp stderr:', stderr[:300])
+        raise YtdlpBlocked(YOUTUBE_BOT_MESSAGE)
+    if p.returncode != 0:
+        if stderr:
+            log('yt-dlp stderr:', stderr[:300])
+        raise RuntimeError((stderr or p.stdout or 'yt-dlp failed')[:1000])
     if not urls:
+        if stderr:
+            log('yt-dlp stderr:', stderr[:300])
         raise RuntimeError('yt-dlp returned no audio URL for this video')
     return urls[0]
 
@@ -699,7 +954,7 @@ def live_status(url) -> str:
     """yt-dlp live_status: is_live / is_upcoming / was_live / not_live ... ('' on error)."""
     try:
         p = stdout_probe([*YTDLP_CMD, '--skip-download', '--no-warnings', '--no-playlist',
-                          '--print', 'live_status', url], timeout=60)
+                          *ytdlp_extra_args(), '--print', 'live_status', url], timeout=60)
         status = p.stdout.strip().splitlines()[-1].strip() if p.stdout.strip() else ''
         stderr = ' '.join((p.stderr or '').split())
         if not status and stderr:
@@ -723,6 +978,7 @@ def vod_capture_loop(url, gen, items: queue.Queue):
     STATE.set_mode('vod')
     initialized = False
     attempt = 0
+    failures = 0
     while not STOP.is_set() and TARGET.get()[1] == gen:
         if not initialized:
             pending = max(0.0, VOD.get_playhead() - 1.0)
@@ -733,6 +989,7 @@ def vod_capture_loop(url, gen, items: queue.Queue):
             STATE.drop_vod_after(pending)
             VOD.begin(gen, pending)
             attempt = 0
+            failures = 0
         session = VOD.get_session(gen)
         if session is None:
             start = max(0.0, VOD.get_playhead() - 1.0)
@@ -779,12 +1036,10 @@ def vod_capture_loop(url, gen, items: queue.Queue):
                 continue
             processed, playhead = VOD.get_processed()
             if processed <= run_from + 0.05:
-                STATE.set_status('Не удалось загрузить видео — пробую снова…', 'error')
-                end = time.time() + 2.5
-                while (time.time() < end and not STOP.is_set()
-                       and TARGET.get()[1] == gen and not VOD.has_pending(gen)):
-                    time.sleep(0.1)
+                if enter_page_fallback(gen, TARGET.get()[0]):
+                    return
                 continue
+            failures = 0
             ahead = max(0.0, STATE.vod_translated_end() - playhead)
             STATE.set_status('Перевод готов на %d с вперёд' % int(round(ahead)), 'ok')
             # The file has ended (or this run was exhausted). Keep the HTTP
@@ -792,14 +1047,16 @@ def vod_capture_loop(url, gen, items: queue.Queue):
             while (not STOP.is_set() and TARGET.get()[1] == gen
                    and not VOD.has_pending(gen)):
                 time.sleep(0.2)
+        except YtdlpBlocked:
+            log('VOD yt-dlp manifest is blocked by YouTube bot-check')
+            if TARGET.get()[1] == gen and not STOP.is_set():
+                if enter_page_fallback(gen, TARGET.get()[0]):
+                    return
         except Exception as e:
             log('VOD capture error:', type(e).__name__, e)
             if TARGET.get()[1] == gen and not STOP.is_set():
-                STATE.set_status('Ошибка загрузки видео — пробую снова…', 'error')
-                end = time.time() + 2.5
-                while (time.time() < end and not STOP.is_set()
-                       and TARGET.get()[1] == gen and not VOD.has_pending(gen)):
-                    time.sleep(0.1)
+                if enter_page_fallback(gen, TARGET.get()[0]):
+                    return
         finally:
             with TARGET.lock:
                 if TARGET.proc is proc:
@@ -829,8 +1086,17 @@ def vod_capture_loop(url, gen, items: queue.Queue):
 def capture_loop(items: queue.Queue):
     attempt = 0
     checked_gen = None
+    backoff_gen = None
+    ytdlp_failures = 0
     while not STOP.is_set():
+        if STATE.mode == 'page':
+            while not STOP.is_set() and STATE.mode == 'page':
+                time.sleep(0.2)
+            continue
         video_id, gen = TARGET.get()
+        if backoff_gen != gen:
+            backoff_gen = gen
+            ytdlp_failures = 0
         if not video_id:
             STATE.set_status('Откройте видео YouTube — перевод подключится сам', 'warn')
             TARGET.wait_change(gen)
@@ -843,21 +1109,36 @@ def capture_loop(items: queue.Queue):
             if TARGET.get()[1] != gen:
                 continue
             if status == YTDLP_BOT_CHECK:
-                STATE.set_status('YouTube просит подтвердить, что вы не бот — попробуйте без VPN', 'error')
-                TARGET.wait_change(gen, 5)
+                if STATE.mode == 'vod':
+                    enter_page_fallback(gen, video_id)
+                    continue
+                ytdlp_failures += 1
+                delay = ytdlp_backoff_delay(ytdlp_failures)
+                STATE.set_status(YOUTUBE_BOT_MESSAGE, 'error')
+                log('yt-dlp backoff after bot-check: %d s' % delay)
+                TARGET.wait_change(gen, delay)
                 continue
             if status == 'is_upcoming':
+                ytdlp_failures = 0
                 STATE.set_status('Эфир ещё не начался — жду начала', 'warn')
                 TARGET.wait_change(gen, 30)
                 continue
             if status in ('was_live', 'not_live', 'post_live'):
+                ytdlp_failures = 0
                 STATE.set_mode('vod')
                 vod_capture_loop(url, gen, items)
                 continue
             if status != 'is_live':
-                STATE.set_status('Не удалось проверить эфир — пробую снова…', 'error')
-                TARGET.wait_change(gen, 5)
+                if STATE.mode == 'vod':
+                    enter_page_fallback(gen, video_id)
+                    continue
+                ytdlp_failures += 1
+                delay = ytdlp_backoff_delay(ytdlp_failures)
+                STATE.set_status('Не удалось проверить видео — пробую снова через %d с…' % delay, 'error')
+                log('yt-dlp backoff after status error: %d s' % delay)
+                TARGET.wait_change(gen, delay)
                 continue
+            ytdlp_failures = 0
             STATE.set_mode('live')
             checked_gen = gen
         attempt += 1
@@ -889,6 +1170,7 @@ def capture_loop(items: queue.Queue):
                     pass
             threading.Thread(target=drain_stderr, args=(proc,), daemon=True).start()
             STATE.set_status('Слушаю эфир • русский перевод идёт', 'ok')
+            ytdlp_failures = 0
             read_audio(proc.stdout, items, gen)
             log('Audio stream ended')
             if STOP.is_set():
@@ -901,11 +1183,22 @@ def capture_loop(items: queue.Queue):
                 continue
             STATE.set_status('Поток переподключается…', 'warn')
             time.sleep(1.5)
+        except YtdlpBlocked:
+            log('yt-dlp manifest is blocked by YouTube bot-check')
+            if TARGET.get()[1] == gen:
+                ytdlp_failures += 1
+                delay = ytdlp_backoff_delay(ytdlp_failures)
+                STATE.set_status(YOUTUBE_BOT_MESSAGE, 'error')
+                log('yt-dlp backoff after blocked manifest: %d s' % delay)
+                TARGET.wait_change(gen, delay)
         except Exception as e:
             log('Capture error:', type(e).__name__, e)
             if TARGET.get()[1] == gen:
-                STATE.set_status('Нет соединения с эфиром — пробую снова…', 'error')
-                TARGET.wait_change(gen, 2.5)
+                ytdlp_failures += 1
+                delay = ytdlp_backoff_delay(ytdlp_failures)
+                STATE.set_status('Нет соединения с эфиром — пробую снова через %d с…' % delay, 'error')
+                log('capture backoff: %d s' % delay)
+                TARGET.wait_change(gen, delay)
         finally:
             with TARGET.lock:
                 if TARGET.proc is proc:
@@ -1034,6 +1327,85 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path != '/api/pcm':
+            self.send_body(b'Not found', 'text/plain; charset=utf-8', 404)
+            return
+        if self.headers.get('X-RULV') != '1':
+            self.send_body(b'Forbidden', 'text/plain; charset=utf-8', 403)
+            return
+        try:
+            length = int(self.headers.get('Content-Length') or '0')
+            if length <= 0 or length > 2 * 1024 * 1024:
+                raise ValueError('bad content length')
+            data = json.loads(self.rfile.read(length).decode('utf-8'))
+        except Exception:
+            self.send_body(b'Bad request', 'text/plain; charset=utf-8', 400)
+            return
+
+        ok_body = json.dumps({'ok': True}).encode('utf-8')
+        if data.get('stop'):
+            PAGE_AUDIO.stop()
+            with TARGET.lock:
+                TARGET.gen += 1
+                TARGET.video_id = ''
+                proc = TARGET.proc
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            STATE.reset('')
+            STATE.set_mode('live')
+            STATE.set_status('Ожидаю видео…', 'warn')
+            self.send_body(ok_body, 'application/json; charset=utf-8')
+            return
+
+        video_id = str(data.get('videoId') or '')
+        if not VIDEO_ID_RE.match(video_id):
+            self.send_body(b'Bad videoId', 'text/plain; charset=utf-8', 400)
+            return
+        if data.get('reset'):
+            PAGE_AUDIO.reset()
+        pcm_text = data.get('pcm') or ''
+        if not pcm_text:
+            self.send_body(ok_body, 'application/json; charset=utf-8')
+            return
+        try:
+            pcm = base64.b64decode(pcm_text, validate=True)
+            t_end = float(data.get('t'))
+            if not math.isfinite(t_end):
+                raise ValueError('t is not finite')
+        except Exception:
+            self.send_body(b'Bad PCM payload', 'text/plain; charset=utf-8', 400)
+            return
+
+        if (not PAGE_AUDIO.active()) or PAGE_AUDIO.video_id != video_id:
+            if PAGE_AUDIO.active():
+                PAGE_AUDIO.stop()
+            if STATE.mode == 'page' and STATE.video_id == video_id:
+                # VOD fallback already set the state/status; create the first
+                # page stream without losing the user-facing fallback message.
+                PAGE_AUDIO.start(TARGET.get()[1], video_id)
+            else:
+                with TARGET.lock:
+                    TARGET.gen += 1
+                    gen = TARGET.gen
+                    proc = TARGET.proc
+                    STATE.begin_page(video_id, fallback=False)
+                    PAGE_AUDIO.start(gen, video_id)
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+        if not PAGE_AUDIO.write(pcm, t_end):
+            self.send_body(b'Page capture is not active', 'text/plain; charset=utf-8', 409)
+            return
+        LAST_ALIVE[0] = time.time()
+        self.send_body(ok_body, 'application/json; charset=utf-8')
+
     def do_GET(self):
         parts = urllib.parse.urlsplit(self.path)
         path = parts.path
@@ -1057,25 +1429,26 @@ class Handler(BaseHTTPRequestHandler):
                 if q.get('alive'):
                     LAST_ALIVE[0] = time.time()
                 watch = (q.get('watch') or [''])[0]
-                if watch:
-                    switched = TARGET.request(watch, focus=bool(q.get('focus')))
-                    if switched:
-                        STATE.set_mode('vod' if q.get('vod') else 'live')
-                if t_val is not None:
-                    VOD.set_playhead(t_val)
-                    gen = TARGET.get()[1]
-                    pending = None
-                    if STATE.mode == 'vod':
-                        pending = VOD.request_seek(t_val, gen)
-                    if pending is not None:
-                        STATE.drop_vod_after(pending)
-                        with TARGET.lock:
-                            proc = TARGET.proc if TARGET.gen == gen else None
-                        if proc is not None:
-                            try:
-                                proc.terminate()
-                            except Exception:
-                                pass
+                if STATE.mode != 'page':
+                    if watch:
+                        switched = TARGET.request(watch, focus=bool(q.get('focus')))
+                        if switched:
+                            STATE.set_mode('vod' if q.get('vod') else 'live')
+                    if t_val is not None:
+                        VOD.set_playhead(t_val)
+                        gen = TARGET.get()[1]
+                        pending = None
+                        if STATE.mode == 'vod':
+                            pending = VOD.request_seek(t_val, gen)
+                        if pending is not None:
+                            STATE.drop_vod_after(pending)
+                            with TARGET.lock:
+                                proc = TARGET.proc if TARGET.gen == gen else None
+                            if proc is not None:
+                                try:
+                                    proc.terminate()
+                                except Exception:
+                                    pass
             snap_t = t_val
             if snap_t is None and STATE.mode == 'vod':
                 snap_t = VOD.get_playhead()
@@ -1112,6 +1485,7 @@ def main():
             raise
         items = queue.Queue(maxsize=24)
         threading.Thread(target=processor, args=(items, worker), name='subtitles-processor', daemon=True).start()
+        threading.Thread(target=page_capture_loop, args=(items,), name='page-capture', daemon=True).start()
         capture_loop(items)
         items.put(None)
         # Let the last utterance finish and reach the page.
@@ -1124,6 +1498,10 @@ def main():
         time.sleep(2)
     finally:
         STOP.set()
+        try:
+            PAGE_AUDIO.stop()
+        except Exception:
+            pass
         worker.stop()
         server.shutdown()
         server.server_close()

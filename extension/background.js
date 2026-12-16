@@ -4,6 +4,7 @@
 // (48766). Audio comes back as base64 WAV and is played from a Blob URL.
 const STATE_URL = 'http://127.0.0.1:48765/api/state';
 const TTS_URL = 'http://127.0.0.1:48766/synthesize';
+const PCM_URL = 'http://127.0.0.1:48765/api/pcm';
 const NATIVE_HOST = 'com.rulivevoice.launcher';
 const START_THROTTLE_MS = 30000;
 let lastStartAt = 0;
@@ -23,7 +24,13 @@ function nativeCommand(cmd) {
   });
 }
 
-function maybeStartEngine() {
+async function maybeStartEngine() {
+  try {
+    const stored = await chrome.storage.local.get({ engineStoppedByUser: false });
+    if (stored && stored.engineStoppedByUser === true) {
+      return { ok: false, stoppedByUser: true, error: 'engine stopped by user' };
+    }
+  } catch (_) {}
   const now = Date.now();
   if (now - lastStartAt < START_THROTTLE_MS) return Promise.resolve({ ok: true, starting: true, throttled: true });
   lastStartAt = now;
@@ -64,15 +71,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch(async (error) => {
         // Engine is not running. If a live stream is playing, start it automatically.
         const engine = message.live ? await maybeStartEngine() : null;
-        sendResponse({ ok: false, error: String((error && error.message) || error), engine });
+        let stoppedByUser = false;
+        try {
+          const stored = await chrome.storage.local.get({ engineStoppedByUser: false });
+          stoppedByUser = !!stored && stored.engineStoppedByUser === true;
+        } catch (_) {}
+        sendResponse({ ok: false, error: String((error && error.message) || error), engine, stoppedByUser });
       });
     return true;
   }
 
   if (message.type === 'native') {
     const cmd = ['start', 'stop', 'status'].includes(message.cmd) ? message.cmd : 'status';
-    if (cmd === 'start') lastStartAt = Date.now();
-    nativeCommand(cmd).then(sendResponse);
+    (async () => {
+      if (cmd === 'start') {
+        lastStartAt = Date.now();
+        await chrome.storage.local.set({ engineStoppedByUser: false });
+      } else if (cmd === 'stop') {
+        await chrome.storage.local.set({ engineStoppedByUser: true });
+      }
+      sendResponse(await nativeCommand(cmd));
+    })();
     return true;
   }
 
@@ -100,6 +119,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const audio = await arrayBufferToBase64(buffer);
         sendResponse({ ok: true, audio });
       })
+      .catch((error) => sendResponse({ ok: false, error: String((error && error.message) || error) }));
+    return true;
+  }
+
+  if (message.type === 'pagePcm') {
+    fetch(PCM_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-RULV': '1' },
+      body: JSON.stringify(message.body || {})
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.json();
+      })
+      .then((data) => sendResponse({ ok: true, data }))
       .catch((error) => sendResponse({ ok: false, error: String((error && error.message) || error) }));
     return true;
   }

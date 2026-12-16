@@ -120,7 +120,8 @@ function testNeuralVoice() {
 }
 
 function onReady() {
-  chrome.storage.local.get(DEFAULTS, (items) => {
+  chrome.storage.local.get({ ...DEFAULTS, engineStoppedByUser: false }, (items) => {
+    engineStoppedByUser = items && items.engineStoppedByUser === true;
     settings = { ...DEFAULTS, ...(items || {}) };
     settings.rate = clampRate(settings.rate);
     settings.volume = clampVolume(settings.volume);
@@ -169,15 +170,26 @@ function onReady() {
     $('testVoice').addEventListener('click', testNeuralVoice);
     $('engineStart').addEventListener('click', () => engineCommand('start'));
     $('engineStop').addEventListener('click', () => engineCommand('stop'));
-  });
 
-  pollBridge();
-  setInterval(pollBridge, 1000);
+    if (chrome.storage.onChanged && chrome.storage.onChanged.addListener) {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === 'local' && Object.prototype.hasOwnProperty.call(changes, 'engineStoppedByUser')) {
+          engineStoppedByUser = changes.engineStoppedByUser.newValue === true;
+        }
+      });
+    }
+
+    pollBridge();
+    setInterval(pollBridge, 1000);
+  });
 }
 
 let engineNote = '';
+let engineStoppedByUser = false;
 
 function engineCommand(cmd) {
+  engineStoppedByUser = cmd === 'stop';
+  chrome.storage.local.set({ engineStoppedByUser });
   engineNote = cmd === 'start' ? 'Запускаю переводчик… (до минуты)' : 'Останавливаю…';
   $('status').textContent = engineNote;
   $('status').className = 'status loading';
@@ -201,6 +213,15 @@ async function pollBridge() {
     const response = await fetch(STATE_URL + '?_ts=' + Date.now(), { cache: 'no-store' });
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const state = await response.json();
+    if (engineStoppedByUser) {
+      $('engineStart').hidden = false;
+      $('engineStop').hidden = true;
+      status.textContent = 'Переводчик выключен. Нажмите «Запустить переводчик», чтобы включить снова';
+      status.className = 'status ended';
+      $('nowRu').textContent = '—';
+      $('nowEn').textContent = '';
+      return;
+    }
     engineNote = '';
     $('engineStart').hidden = true;
     $('engineStop').hidden = false;
@@ -214,7 +235,9 @@ async function pollBridge() {
   } catch (_) {
     $('engineStart').hidden = false;
     $('engineStop').hidden = true;
-    status.textContent = engineNote || 'Переводчик выключен. Он запустится сам, когда вы откроете прямой эфир YouTube.';
+    status.textContent = engineStoppedByUser
+      ? 'Переводчик выключен. Нажмите «Запустить переводчик», чтобы включить снова'
+      : (engineNote || 'Переводчик выключен. Он запустится сам, когда вы откроете прямой эфир YouTube.');
     status.className = 'status ' + (engineNote ? 'loading' : 'ended');
     $('nowRu').textContent = '—';
     $('nowEn').textContent = '';

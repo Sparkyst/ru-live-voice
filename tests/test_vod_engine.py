@@ -4,6 +4,7 @@ Run from the repository root:
     python -m unittest tests.test_vod_engine -v
 """
 import importlib.util
+import base64
 import io
 import json
 import math
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 import contextlib
 from pathlib import Path
@@ -421,15 +423,179 @@ class UnitVodState(unittest.TestCase):
         try:
             deadline = time.time() + 3
             while time.time() < deadline:
-                if lt.STATE.status.startswith('YouTube просит подтвердить'):
+                if lt.STATE.status.startswith('YouTube временно заблокировал'):
                     break
                 time.sleep(0.02)
             self.assertEqual(lt.STATE.status,
-                             'YouTube просит подтвердить, что вы не бот — попробуйте без VPN')
+                             'YouTube временно заблокировал загрузку звука (проверка на бота). '
+                             'Выключите VPN или подождите — либо включите перевод звука вкладки')
             self.assertEqual(lt.STATE.level, 'error')
         finally:
             lt.STOP.set()
             thread.join(2)
+
+    def test_page_pcm_http_synthetic_pcm_and_reset(self):
+        port = free_port()
+        video_id = 'PAGEVIDEO01'
+        lt = load_lt('rulv_lt_page_pcm', {
+            'LIVE_TRANSLATE_PORT': str(port),
+            'YT_LIVE_URL': 'https://www.youtube.com/watch?v=' + video_id,
+            'RULIVE_FFMPEG': sys.executable,
+        })
+        lt.translate_ru = lambda text: 'Привет.'
+
+        class Worker:
+            def transcribe(self, pcm):
+                return {'text': 'Hello page.', 'inferenceSeconds': 0.01}
+
+            def restart(self):
+                pass
+
+        items = queue.Queue(maxsize=24)
+        processor = threading.Thread(target=lt.processor, args=(items, Worker()), daemon=True)
+        page_reader = threading.Thread(target=lt.page_capture_loop, args=(items,), daemon=True)
+        processor.start()
+        page_reader.start()
+        server = lt.start_http()
+        try:
+            base = 'http://127.0.0.1:{}'.format(port)
+
+            def post(payload, trusted=True):
+                headers = {'Content-Type': 'application/json'}
+                if trusted:
+                    headers['X-RULV'] = '1'
+                req = urllib.request.Request(base + '/api/pcm',
+                                             data=json.dumps(payload).encode('utf-8'),
+                                             headers=headers, method='POST')
+                with urllib.request.urlopen(req, timeout=3) as response:
+                    return response.status
+
+            all_pcm = fake_audio_pcm()
+            for i in range(3):
+                part = all_pcm[i * 16000:(i + 1) * 16000]
+                self.assertEqual(len(part), 16000)
+                self.assertEqual(post({'videoId': video_id, 't': (i + 1) * 0.5,
+                                       'pcm': base64.b64encode(part).decode('ascii')}), 200)
+
+            deadline = time.time() + 3
+            segments = []
+            while time.time() < deadline:
+                with lt.STATE.lock:
+                    segments = list(lt.STATE.segments)
+                if segments:
+                    break
+                time.sleep(0.03)
+            self.assertEqual(len(segments), 1, 'synthetic page PCM must produce a live-like segment')
+            seg = segments[0]
+            self.assertEqual(lt.STATE.mode, 'page')
+            self.assertEqual(lt.STATE.video_id, video_id)
+            self.assertEqual(seg['en'], 'Hello page.')
+            self.assertEqual(seg['ru'], 'Привет.')
+            self.assertAlmostEqual(seg['start'], 0.0, delta=0.05)
+            self.assertAlmostEqual(seg['sec'], 1.3, delta=0.1)
+
+            req = urllib.request.Request(base + '/api/pcm',
+                                         data=json.dumps({'videoId': video_id, 't': 0, 'pcm': ''}).encode(),
+                                         headers={'Content-Type': 'application/json'}, method='POST')
+            with self.assertRaises(urllib.error.HTTPError) as denied:
+                urllib.request.urlopen(req, timeout=3)
+            self.assertEqual(denied.exception.code, 403, 'X-RULV is mandatory for PCM')
+
+            tone = pcm_for([(0.5, 'tone')])
+            self.assertEqual(post({'videoId': video_id, 't': 5.0,
+                                   'pcm': base64.b64encode(tone).decode('ascii')}), 200)
+            self.assertEqual(post({'videoId': video_id, 't': 5.0, 'reset': True}), 200)
+            time.sleep(0.4)
+            with lt.STATE.lock:
+                self.assertEqual(len(lt.STATE.segments), 1,
+                                 'seek reset must discard the unfinished page phrase')
+        finally:
+            lt.STOP.set()
+            lt.PAGE_AUDIO.stop()
+            try:
+                items.put_nowait(None)
+            except queue.Full:
+                pass
+            processor.join(2)
+            page_reader.join(2)
+            server.shutdown()
+            server.server_close()
+
+    def test_vod_bot_check_falls_back_to_page(self):
+        lt = load_lt('rulv_lt_page_fallback', {
+            'RULIVE_FFMPEG': sys.executable,
+            'YT_LIVE_URL': 'https://www.youtube.com/watch?v=EEEEEEEEEEE',
+        })
+        lt.STATE.set_mode('vod')
+        lt.live_status = lambda url: lt.YTDLP_BOT_CHECK
+        thread = threading.Thread(target=lt.capture_loop, args=(queue.Queue(),), daemon=True)
+        thread.start()
+        try:
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                if lt.STATE.mode == 'page':
+                    break
+                time.sleep(0.02)
+            self.assertEqual(lt.STATE.mode, 'page')
+            self.assertEqual(lt.STATE.status,
+                             'YouTube ограничил загрузку — перевожу звук со страницы (голос с задержкой)')
+        finally:
+            lt.STOP.set()
+            thread.join(2)
+
+    def test_ytdlp_error_backoff_schedule(self):
+        lt = load_lt('rulv_lt_backoff', {
+            'RULIVE_FFMPEG': sys.executable,
+            'YT_LIVE_URL': 'https://www.youtube.com/watch?v=FFFFFFFFFFF',
+        })
+        self.assertEqual([lt.ytdlp_backoff_delay(i) for i in range(1, 7)],
+                         [5, 15, 45, 120, 300, 300])
+        waits = []
+        lt.live_status = lambda url: lt.YTDLP_BOT_CHECK
+
+        def fake_wait(gen, timeout=None):
+            waits.append(timeout)
+            if len(waits) >= 5:
+                lt.STOP.set()
+            return False
+
+        lt.TARGET.wait_change = fake_wait
+        lt.capture_loop(queue.Queue())
+        self.assertEqual(waits, [5, 15, 45, 120, 300])
+        self.assertEqual(lt.STATE.status, lt.YOUTUBE_BOT_MESSAGE)
+
+    def test_ytdlp_extra_args_deno_and_optional_cookies(self):
+        lt = self.lt
+        old_deno = os.environ.pop('RULIVE_DENO', None)
+        old_cookies = os.environ.pop('RULIVE_COOKIES_FROM_BROWSER', None)
+        old_config = dict(lt.CONFIG)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                fake_deno = Path(td) / 'deno.exe'
+                fake_deno.write_bytes(b'fake')
+                os.environ['RULIVE_DENO'] = str(fake_deno)
+                args = lt.ytdlp_extra_args()
+                self.assertIn('--js-runtimes', args)
+                self.assertIn('deno:' + str(fake_deno), args)
+                self.assertNotIn('--cookies-from-browser', args, 'cookies are off by default')
+                os.environ['RULIVE_COOKIES_FROM_BROWSER'] = 'chrome:Default'
+                args = lt.ytdlp_extra_args()
+                self.assertIn('--cookies-from-browser', args)
+                self.assertIn('chrome:Default', args)
+                os.environ.pop('RULIVE_COOKIES_FROM_BROWSER', None)
+                lt.CONFIG['cookies_from_browser'] = 'firefox'
+                self.assertIn('firefox', lt.ytdlp_extra_args())
+        finally:
+            lt.CONFIG.clear()
+            lt.CONFIG.update(old_config)
+            if old_deno is None:
+                os.environ.pop('RULIVE_DENO', None)
+            else:
+                os.environ['RULIVE_DENO'] = old_deno
+            if old_cookies is None:
+                os.environ.pop('RULIVE_COOKIES_FROM_BROWSER', None)
+            else:
+                os.environ['RULIVE_COOKIES_FROM_BROWSER'] = old_cookies
 
 
 class VodIntegration(unittest.TestCase):

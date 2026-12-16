@@ -11,6 +11,8 @@ REPO="Sparkyst/ru-live-voice"
 INSTALL_DIR="${RULIVE_INSTALL_DIR:-$HOME/RULiveVoice}"
 UV_URL="https://github.com/astral-sh/uv/releases/download/0.12.17/uv-aarch64-apple-darwin.tar.gz"
 UV_SHA="85f00cbdc6dd3e97eba4c31b4d014375a9fdfe8f570023b84e5102fc3456896b"
+DENO_URL="https://github.com/denoland/deno/releases/download/v2.9.9/deno-aarch64-apple-darwin.zip"
+DENO_SHA="09a92f9c78ae8f6215631156dd5585f038aa81f9e20d185d6f8a7dcfe925e17f"
 SILERO_URL="https://github.com/some1-in-here/silero-tts-onnx/releases/download/v0.10.0/silero-v5_6_ru-onnx-48000.zip"
 SILERO_SHA="8f483047e0744022e7bd30a5955f66260710aadee055c7c7f1da02ecf930ab2d"
 SV_BASE="https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07"
@@ -65,6 +67,18 @@ if [ "${RULIVE_SKIP_BACKEND:-0}" != "1" ]; then
     fetch "$UV_URL" "$INSTALL_DIR/bin/uv.tar.gz" "$UV_SHA" 'uv'
     tar xzf "$INSTALL_DIR/bin/uv.tar.gz" -C "$INSTALL_DIR/bin" --strip-components 1
     rm -f "$INSTALL_DIR/bin/uv.tar.gz" "$INSTALL_DIR/bin/uvx"
+  fi
+  DENO="$INSTALL_DIR/bin/deno"
+  if [ ! -x "$DENO" ]; then
+    fetch "$DENO_URL" "$INSTALL_DIR/bin/deno.zip" "$DENO_SHA" 'Deno 2.9.9 (JS-runtime для YouTube)'
+    rm -rf "$INSTALL_DIR/bin/deno_extract"
+    mkdir -p "$INSTALL_DIR/bin/deno_extract"
+    unzip -q "$INSTALL_DIR/bin/deno.zip" -d "$INSTALL_DIR/bin/deno_extract"
+    DENO_FOUND="$(find "$INSTALL_DIR/bin/deno_extract" -type f -name deno -print -quit)"
+    [ -n "$DENO_FOUND" ] || fail 'в архиве Deno не найден исполняемый файл deno'
+    cp "$DENO_FOUND" "$DENO"
+    chmod +x "$DENO"
+    rm -rf "$INSTALL_DIR/bin/deno_extract" "$INSTALL_DIR/bin/deno.zip"
   fi
   export UV_PYTHON_INSTALL_DIR="$INSTALL_DIR/runtime/python" UV_CACHE_DIR="$INSTALL_DIR/.uv-cache" UV_LINK_MODE=copy
   if [ ! -x "$INSTALL_DIR/venv/bin/python" ]; then

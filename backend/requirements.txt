@@ -4,4 +4,5 @@ numpy==2.4.4
 soundfile==0.14.0
 num2words==0.5.14
 yt-dlp==2026.10.26
+yt-dlp-ejs==0.8.0
 imageio-ffmpeg==0.8.2

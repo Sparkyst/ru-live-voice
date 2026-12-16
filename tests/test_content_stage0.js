@@ -87,11 +87,54 @@ class FakeAudio {
 FakeAudio.instances = [];
 FakeAudio.defaultDuration = 4.0;
 
+class FakeGainNode {
+  constructor() {
+    this.gain = { value: 1 };
+    this.destinations = [];
+  }
+  connect(destination) { this.destinations.push(destination); }
+}
+
+class FakeAudioSourceNode {
+  constructor(video) { this.video = video; this.destinations = []; }
+  connect(destination) { this.destinations.push(destination); }
+  disconnect() { this.destinations = []; }
+}
+
+class FakeScriptNode {
+  constructor() { this.onaudioprocess = null; this.destinations = []; }
+  connect(destination) { this.destinations.push(destination); }
+}
+
+class FakeAudioContext {
+  constructor(options) {
+    this.sampleRate = (options && options.sampleRate) || 16000;
+    this.state = FakeAudioContext.startState;
+    this.destination = {};
+    this.createdSources = 0;
+    this.gains = [];
+    this.scripts = [];
+    this.resumeCalls = 0;
+    FakeAudioContext.instances.push(this);
+  }
+  createGain() { const gain = new FakeGainNode(); this.gains.push(gain); return gain; }
+  createMediaElementSource(video) { this.createdSources += 1; return new FakeAudioSourceNode(video); }
+  createScriptProcessor() { const node = new FakeScriptNode(); this.scripts.push(node); return node; }
+  async resume() {
+    this.resumeCalls += 1;
+    if (FakeAudioContext.allowResume) this.state = 'running';
+  }
+}
+FakeAudioContext.instances = [];
+FakeAudioContext.startState = 'running';
+FakeAudioContext.allowResume = true;
+
 function makeHarness(initialStored, initialState, options = {}) {
   const timers = [];
   const stateQueue = [];
   let lastState = initialState || { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok' };
   const synthRequests = [];
+  const pageMessages = [];
   const getStateMessages = [];
   const storageListeners = [];
   const stored = { ...initialStored };
@@ -102,7 +145,7 @@ function makeHarness(initialStored, initialState, options = {}) {
   const doc = new Elem('html');
   doc.appendChild(body);
   const video = {
-    paused: false, muted: options.videoMuted === true, volume: 1, currentTime: 0,
+    paused: false, muted: options.videoMuted === true, volume: options.videoVolume ?? 1, currentTime: 0,
     ended: false, listeners: Object.create(null),
     addEventListener(type, fn) { (this.listeners[type] || (this.listeners[type] = [])).push(fn); }
   };
@@ -140,12 +183,21 @@ function makeHarness(initialStored, initialState, options = {}) {
         if (message.type === 'getState') {
           getStateMessages.push(message);
           const state = stateQueue.length ? stateQueue.shift() : lastState;
+          if (state && state.__getStateResponse) {
+            callback && callback(state.__getStateResponse);
+            return;
+          }
           lastState = state;
           callback && callback({ ok: true, state });
           return;
         }
         if (message.type === 'synthesize') {
           synthRequests.push({ message, callback });
+          return;
+        }
+        if (message.type === 'pagePcm') {
+          pageMessages.push(message.body);
+          callback && callback({ ok: true, data: { ok: true } });
           return;
         }
         callback && callback({ ok: false, error: 'unknown message' });
@@ -163,6 +215,8 @@ function makeHarness(initialStored, initialState, options = {}) {
     console, document, chrome, location: { href: 'https://www.youtube.com/watch?v=38f14vHSCFo' },
     URL, URLSearchParams, Blob, atob, btoa, Promise, setTimeout: setTimeoutStub, clearTimeout() {},
     setInterval: setIntervalStub, clearInterval: clearIntervalStub, Audio: FakeAudio,
+    AudioContext: options.AudioContext,
+    AudioWorkletNode: options.AudioWorkletNode,
     speechSynthesis: synth, SpeechSynthesisUtterance: class {},
     addEventListener() {}
   };
@@ -195,7 +249,7 @@ function makeHarness(initialStored, initialState, options = {}) {
   function emitVideo(type) {
     for (const fn of video.listeners[type] || []) fn({ type, target: video });
   }
-  return { chrome, document, video, sandbox, timers, intervals, stateQueue, synthRequests, getStateMessages, changeStorage, respondSynth, nextPoll, emitVideo, state, stored };
+  return { chrome, document, video, sandbox, timers, intervals, stateQueue, synthRequests, pageMessages, getStateMessages, changeStorage, respondSynth, nextPoll, emitVideo, state, stored };
 }
 
 async function testVolumeZeroAndImmediateChange() {
@@ -478,6 +532,121 @@ async function testVodToggleAndPurePlaybackRate() {
   assert.strictEqual(rate(0, 2), 1);
 }
 
+async function testPageAudioGraphAndGainDucking() {
+  FakeAudio.instances = [];
+  FakeAudio.defaultDuration = 4.0;
+  FakeAudioContext.instances = [];
+  FakeAudioContext.startState = 'running';
+  FakeAudioContext.allowResume = true;
+  const initial = { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok', mode: 'live' };
+  const h = makeHarness(
+    { volume: 0.8, voiceEnabled: true, muteOriginal: true, translateVod: true },
+    initial,
+    { live: true, videoVolume: 0.6, AudioContext: FakeAudioContext }
+  );
+  await flush();
+  assert.strictEqual(FakeAudioContext.instances.length, 1, 'one AudioContext is enough');
+  const ctx = FakeAudioContext.instances[0];
+  assert.strictEqual(ctx.createdSources, 1, 'source->gain->destination is built once');
+  assert.strictEqual(h.video.volume, 1, 'the media element is kept at full scale');
+  assert.strictEqual(h.video.muted, false, 'muted would silence the captured source');
+  assert.strictEqual(ctx.gains.length, 2, 'originalGain + zero-gain PCM sink');
+  assert.ok(Math.abs(ctx.gains[0].gain.value - 0.6) < 1e-9,
+    'originalGain reflects the user volume captured before interception; actual=' +
+    ctx.gains[0].gain.value + ' state=' + ctx.state + ' videoVol=' + h.video.volume);
+  assert.strictEqual(h.getStateMessages[0].watch, '', 'live page mode does not use yt-dlp');
+  assert.strictEqual(h.getStateMessages[0].live, true);
+  assert.strictEqual(h.getStateMessages[0].alive, true);
+
+  await h.nextPoll(h.state(2, [], 'page'));
+  await h.nextPoll(h.state(2, [], 'page'));
+  assert.strictEqual(FakeAudioContext.instances.length, 1);
+  assert.strictEqual(ctx.createdSources, 1, 'polling must not create a second MediaElementAudioSourceNode');
+  assert.strictEqual(ctx.gains.length, 2);
+
+  await h.nextPoll(h.state(3, [{ id: 3, en: 'Hello.', ru: 'Привет.' }], 'page'));
+  assert.strictEqual(h.synthRequests.length, 1);
+  assert.ok(Math.abs(ctx.gains[0].gain.value - 0.6 * 0.15) < 1e-9,
+    'originalGain ducks to 15% while Russian speech is active');
+  h.respondSynth(0);
+  await flush();
+  assert.strictEqual(FakeAudio.instances.length, 1);
+  assert.strictEqual(FakeAudio.instances[0].played, true);
+
+  h.video.volume = 0.3;
+  h.emitVideo('volumechange');
+  await flush();
+  assert.strictEqual(h.video.volume, 1, 'user volume is mirrored through gain, not element volume');
+  assert.ok(Math.abs(ctx.gains[0].gain.value - 0.3 * 0.15) < 1e-9);
+  FakeAudio.instances[0].onended();
+  await flush();
+  assert.ok(Math.abs(ctx.gains[0].gain.value - 0.3) < 1e-9,
+    'originalGain returns to the user volume after the phrase');
+  assert.strictEqual(h.video.muted, false, 'ducking never uses video.muted');
+  assert.strictEqual(FakeAudioContext.instances.length, 1);
+  assert.strictEqual(ctx.createdSources, 1);
+}
+
+async function testPageAudioSuspendedDoesNotIntercept() {
+  FakeAudioContext.instances = [];
+  FakeAudioContext.startState = 'suspended';
+  FakeAudioContext.allowResume = false;
+  const initial = { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok', mode: 'live' };
+  const h = makeHarness(
+    { volume: 0.8, voiceEnabled: true, muteOriginal: true, translateVod: true },
+    initial,
+    { live: true, videoVolume: 0.6, videoMuted: true, AudioContext: FakeAudioContext }
+  );
+  await flush();
+  const ctx = FakeAudioContext.instances[0];
+  assert(ctx, 'AudioContext is created to try resume');
+  assert.strictEqual(ctx.state, 'suspended');
+  assert.strictEqual(ctx.createdSources, 0, 'do not route the video until the context is running');
+  assert.strictEqual(h.video.volume, 0.6, 'no interception while context is suspended');
+  assert.strictEqual(h.video.muted, true);
+  assert.strictEqual(findById(h.document.body, 'rulv-ru').textContent,
+    'Нажмите на видео, чтобы включить перевод звука');
+
+  FakeAudioContext.allowResume = true;
+  await h.nextPoll(h.state(2, [], 'live'));
+  await flush();
+  assert.strictEqual(ctx.state, 'running');
+  assert.strictEqual(ctx.createdSources, 1, 'retry after a user gesture can intercept');
+  assert.strictEqual(h.video.volume, 1);
+  assert.strictEqual(h.video.muted, false);
+  assert.strictEqual(ctx.gains[0].gain.value, 0,
+    'the user had muted the original: capture works, listening stays silent via gain');
+}
+
+async function testStoppedByUserHidesOverlayAndAllowsRestart() {
+  FakeAudioContext.instances = [];
+  FakeAudioContext.startState = 'running';
+  FakeAudioContext.allowResume = true;
+  const initial = { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok', mode: 'live' };
+  const h = makeHarness(
+    { volume: 1, voiceEnabled: true, muteOriginal: true, translateVod: true },
+    initial,
+    { live: true, AudioContext: FakeAudioContext }
+  );
+  await flush();
+  await h.nextPoll(h.state(2, [], 'page'));
+  await h.nextPoll(h.state(3, [{ id: 3, en: 'Hello.', ru: 'Привет.' }], 'page'));
+  assert.strictEqual(findById(h.document.body, 'rulv-caption').classList.contains('rulv-hidden'), false);
+  assert.strictEqual(findById(h.document.body, 'rulv-ru').textContent, 'Привет.');
+
+  await h.nextPoll({ __getStateResponse: {
+    ok: false, error: 'Failed to fetch', engine: { ok: false, stoppedByUser: true }, stoppedByUser: true
+  } });
+  assert.strictEqual(findById(h.document.body, 'rulv-caption').classList.contains('rulv-hidden'), true,
+    'stopped-by-user engine error must hide the video overlay');
+
+  await h.nextPoll(h.state(4, [], 'page'));
+  await h.nextPoll(h.state(5, [{ id: 5, en: 'Again.', ru: 'Снова.' }], 'page'));
+  assert.strictEqual(findById(h.document.body, 'rulv-caption').classList.contains('rulv-hidden'), false,
+    'after a successful state response the overlay works again');
+  assert.strictEqual(findById(h.document.body, 'rulv-ru').textContent, 'Снова.');
+}
+
 (async () => {
   await testVolumeZeroAndImmediateChange();
   await testVolumeZeroDoesNotMuteOriginalAndRestoresImmediately();
@@ -488,6 +657,9 @@ async function testVodToggleAndPurePlaybackRate() {
   await testVodLateTtsIsSkipped();
   await testVodVolumeZeroKeepsCaptionsAndSkipsTts();
   await testVodToggleAndPurePlaybackRate();
+  await testPageAudioGraphAndGainDucking();
+  await testPageAudioSuspendedDoesNotIntercept();
+  await testStoppedByUserHidesOverlayAndAllowsRestart();
   console.log('OK: content.js settings + VOD tests passed');
 })().catch((error) => {
   console.error(error && error.stack || error);
