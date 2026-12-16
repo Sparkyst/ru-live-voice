@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+"""Portable live English -> Russian subtitle bridge for a public YouTube live stream.
+
+Pipeline: yt-dlp HLS audio -> ffmpeg PCM -> energy-based endpointing -> local
+SenseVoice recognizer (sherpa-onnx) -> Google translate web endpoint
+(MyMemory fallback) -> local HTTP subtitle board.
+"""
+from __future__ import annotations
+
+import array
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+APP_DIR = Path(__file__).resolve().parent
+HOME_DIR = Path(os.environ.get('RULIVE_HOME', str(APP_DIR.parent)))
+CONFIG_PATH = APP_DIR / 'config.json'
+
+
+def load_config():
+    try:
+        return json.loads(CONFIG_PATH.read_text(encoding='utf-8'))
+    except Exception:
+        return {}
+
+
+CONFIG = load_config()
+
+
+def extract_video_id(value: str) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        if 'youtu.be' in parsed.netloc:
+            return parsed.path.strip('/').split('/')[0]
+        if parsed.path.startswith('/live/'):
+            return parsed.path.split('/')[2]
+        return (urllib.parse.parse_qs(parsed.query).get('v') or [''])[0]
+    except Exception:
+        return ''
+
+
+URL = os.environ.get('YT_LIVE_URL') or CONFIG.get('youtube_url') or 'https://www.youtube.com/watch?v=38f14vHSCFo'
+VIDEO_ID = extract_video_id(URL)
+HOST = '127.0.0.1'
+PORT = int(os.environ.get('LIVE_TRANSLATE_PORT') or CONFIG.get('translate_port') or 48765)
+SENSEVOICE_DIR = Path(os.environ.get('RULIVE_SENSEVOICE_DIR') or (HOME_DIR / 'models' / 'sensevoice'))
+SENSEVOICE_MODEL = SENSEVOICE_DIR / 'model.int8.onnx'
+SENSEVOICE_TOKENS = SENSEVOICE_DIR / 'tokens.txt'
+SAMPLE_RATE = 16000
+FRAME_BYTES = 640                 # 20 ms, mono, signed 16-bit
+VOICE_START_RMS = float(os.environ.get('LIVE_VOICE_START_RMS', '110'))  # stream noise floor is ~10-20
+MIN_VOICED_FRAMES = 8             # ignore clicks shorter than 160 ms
+SILENCE_END_FRAMES = 24           # 480 ms pause closes the utterance
+PRE_ROLL_FRAMES = 16              # keep 320 ms before speech onset
+MAX_UTTERANCE_FRAMES = int(os.environ.get('LIVE_MAX_UTTERANCE_FRAMES', '270'))  # 5.4 s max: lower latency
+MAX_HISTORY = 24
+USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+              '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
+STOP = threading.Event()
+
+
+def log(*a):
+    print(datetime.now().strftime('[%H:%M:%S]'), *a, flush=True)
+
+
+YTDLP_CMD = [sys.executable, '-m', 'yt_dlp']
+
+
+def resolve_ffmpeg() -> str:
+    configured = os.environ.get('RULIVE_FFMPEG')
+    if configured and Path(configured).exists():
+        return configured
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        pass
+    found = shutil.which('ffmpeg')
+    if found:
+        return found
+    raise FileNotFoundError('ffmpeg (pip install imageio-ffmpeg)')
+
+
+FFMPEG = resolve_ffmpeg()
+
+
+def canonical_wav(pcm: bytes) -> bytes:
+    """Build a canonical 16 kHz mono PCM16 RIFF WAV recording."""
+    import struct
+    return struct.pack('<4sI4s4sIHHIIHH4sI', b'RIFF', len(pcm) + 36, b'WAVE', b'fmt ',
+                       16, 1, 1, SAMPLE_RATE, SAMPLE_RATE * 2, 2, 16, b'data', len(pcm)) + pcm
+
+
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.status = 'Запуск…'
+        self.level = 'warn'
+        self.segments = []
+        self.seq = 0
+        self.started = time.time()
+        self.last_segment_at = None
+        self.video_id = VIDEO_ID
+
+    def set_status(self, text, level='warn'):
+        with self.lock:
+            self.status = text
+            self.level = level
+        log('STATUS', text)
+
+    def add(self, en, ru, seconds, latency):
+        with self.lock:
+            self.seq += 1
+            item = {
+                'id': self.seq,
+                'en': en,
+                'ru': ru,
+                'at': datetime.now().strftime('%H:%M:%S'),
+                'sec': round(seconds, 1),
+                'latency': round(latency, 1),
+            }
+            self.segments.append(item)
+            if len(self.segments) > MAX_HISTORY:
+                self.segments = self.segments[-MAX_HISTORY:]
+            self.last_segment_at = time.time()
+        log('SEG', json.dumps(item, ensure_ascii=False))
+
+    def snapshot(self):
+        with self.lock:
+            return {'status': self.status, 'level': self.level,
+                    'segments': list(self.segments), 'seq': self.seq,
+                    'uptime': int(time.time() - self.started),
+                    'videoId': self.video_id, 'videoUrl': URL}
+
+
+STATE = State()
+
+
+class SpeechWorker:
+    """Standalone SenseVoice recognizer via sherpa-onnx."""
+
+    def __init__(self):
+        self.recognizer = None
+
+    def start(self):
+        if not SENSEVOICE_MODEL.is_file() or not SENSEVOICE_TOKENS.is_file():
+            raise FileNotFoundError('SenseVoice model not found: ' + str(SENSEVOICE_DIR))
+        import sherpa_onnx
+        log('Loading SenseVoice (sherpa-onnx) from', SENSEVOICE_DIR)
+        t = time.time()
+        self.recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model=str(SENSEVOICE_MODEL), tokens=str(SENSEVOICE_TOKENS),
+            num_threads=4, language='en', use_itn=True, debug=False, provider='cpu')
+        log('SenseVoice ready in %.1fs' % (time.time() - t))
+
+    def transcribe(self, pcm: bytes) -> dict:
+        if self.recognizer is None:
+            raise RuntimeError('SenseVoice recognizer is not loaded')
+        import numpy as np
+        samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32) / 32768.0
+        t = time.time()
+        stream = self.recognizer.create_stream()
+        stream.accept_waveform(SAMPLE_RATE, samples)
+        self.recognizer.decode_stream(stream)
+        return {'text': (stream.result.text or '').strip(), 'inferenceSeconds': round(time.time() - t, 2)}
+
+    def restart(self):
+        self.stop()
+        time.sleep(0.3)
+        self.start()
+
+    def stop(self):
+        self.recognizer = None
+
+
+def clean_english(text: str) -> str:
+    text = ' '.join((text or '').split())
+    text = re.sub(r'\s+([,.!?;:])', r'\1', text)
+    text = re.sub(r'(?:\.\s*){2,}', '. ', text)
+    text = re.sub(r'\s{2,}', ' ', text).strip(' ,;:')
+    if len(re.sub(r'[^A-Za-z]', '', text)) < 2:
+        return ''
+    if text and text[0].islower():
+        text = text[0].upper() + text[1:]
+    return text
+
+
+def translate_ru(text: str) -> str:
+    encoded = urllib.parse.quote(text, safe='')
+    # Lightweight public endpoint used by Chrome's dictionary extension. It is fast
+    # enough for live captions and returns the whole translation as one string.
+    url = ('https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=en&tl=ru&q='
+           + encoded)
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+        with urllib.request.urlopen(req, timeout=15) as res:
+            data = json.loads(res.read().decode('utf-8'))
+        if isinstance(data, list) and data and isinstance(data[0], str):
+            return data[0].strip()
+    except Exception as e:
+        log('clients5 translation failed:', type(e).__name__, e)
+    # Fallback: MyMemory's public translation API.
+    try:
+        url = ('https://api.mymemory.translated.net/get?q=' + encoded + '&langpair=en|ru')
+        req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+        with urllib.request.urlopen(req, timeout=20) as res:
+            data = json.loads(res.read().decode('utf-8'))
+        return (data.get('responseData') or {}).get('translatedText', '').strip()
+    except Exception as e:
+        log('MyMemory translation failed:', type(e).__name__, e)
+    return ''
+
+
+def pcm_rms(frame: bytes) -> float:
+    a = array.array('h')
+    a.frombytes(frame)
+    if not a:
+        return 0.0
+    # Avoid overflow in sum of squares on narrow platforms.
+    return (sum(float(x) * float(x) for x in a) / len(a)) ** 0.5
+
+
+def read_audio(stream, items: queue.Queue):
+    """Endpoint the PCM stream and enqueue utterances for transcription."""
+    pre = deque(maxlen=PRE_ROLL_FRAMES)
+    seg = []
+    voiced = 0
+    silence = 0
+    speaking = False
+    speech_started = 0.0
+    while not STOP.is_set():
+        frame = stream.read(FRAME_BYTES)
+        if not frame:
+            break
+        if len(frame) < FRAME_BYTES:
+            continue
+        rms = pcm_rms(frame)
+        if not speaking:
+            pre.append(frame)
+            if rms >= VOICE_START_RMS:
+                seg = list(pre)
+                voiced = 1
+                silence = 0
+                speaking = True
+                speech_started = time.time() - len(pre) * 0.020
+            continue
+        seg.append(frame)
+        if rms >= VOICE_START_RMS:
+            voiced += 1
+            silence = 0
+        else:
+            silence += 1
+        ending = (silence >= SILENCE_END_FRAMES or len(seg) >= MAX_UTTERANCE_FRAMES)
+        if ending:
+            if voiced >= MIN_VOICED_FRAMES:
+                pcm = b''.join(seg)
+                reason = 'pause' if silence >= SILENCE_END_FRAMES else 'maxlen'
+                item = {'pcm': pcm, 'cut_at': time.time(), 'speech_started': speech_started}
+                log('ENDPOINT reason=%s sec=%.1f voiced=%d frames=%d' % (reason, len(pcm) / 32000, voiced, len(seg)))
+                try:
+                    items.put(item, timeout=3)
+                except queue.Full:
+                    log('Processor backlog: dropping an utterance')
+            speaking = False
+            seg = []
+            voiced = 0
+            silence = 0
+            pre.clear()
+    # Flush a tail when the broadcast ends while a sentence is in progress.
+    if speaking and voiced >= MIN_VOICED_FRAMES:
+        try:
+            items.put({'pcm': b''.join(seg), 'cut_at': time.time(), 'speech_started': speech_started}, timeout=3)
+        except queue.Full:
+            pass
+
+
+def processor(items: queue.Queue, worker: SpeechWorker):
+    while True:
+        item = items.get()
+        if item is None:
+            return
+        try:
+            pcm = item['pcm']
+            seconds = len(pcm) / (SAMPLE_RATE * 2)
+            t0 = time.time()
+            try:
+                result = worker.transcribe(pcm)
+            except Exception as e:
+                log('STT failed, restarting worker:', type(e).__name__, e)
+                worker.restart()
+                result = worker.transcribe(pcm)
+            raw_text = result.get('text', '')
+            en = clean_english(raw_text)
+            if not en:
+                log('Empty recognition, skipped', round(seconds, 1))
+                continue
+            ru = translate_ru(en)
+            if not ru:
+                log('Translation missing for:', en)
+                continue
+            now = time.time()
+            STATE.add(en, ru, seconds, now - item['speech_started'])
+            log('PROCESSING detail stt=%.2fs total=%.2fs' % (result.get('inferenceSeconds', 0), now - t0))
+        except Exception as e:
+            log('Processor error:', type(e).__name__, e)
+
+
+def stdout_probe(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
+                          timeout=kw.pop('timeout', 120), **kw)
+
+
+def get_audio_manifest():
+    log('Resolving live audio manifest with yt-dlp')
+    # 234 is YouTube's high-quality live audio-only HLS rendition (better for STT).
+    p = stdout_probe([*YTDLP_CMD, '-q', '--no-warnings', '--no-playlist', '-f', '234/bestaudio', '-g', URL], timeout=120)
+    if p.returncode != 0:
+        raise RuntimeError((p.stderr or p.stdout or 'yt-dlp failed')[:1000])
+    urls = [line.strip() for line in p.stdout.splitlines() if line.strip().startswith('http')]
+    if not urls:
+        raise RuntimeError('yt-dlp returned no audio manifest (broadcast may have ended)')
+    return urls[0]
+
+
+def stream_is_live() -> bool:
+    try:
+        p = stdout_probe([*YTDLP_CMD, '--skip-download', '--no-warnings', '--print', 'live_status', URL], timeout=60)
+        status = p.stdout.strip().splitlines()[-1].strip() if p.stdout.strip() else ''
+        log('yt-dlp live_status =', status)
+        return status == 'is_live'
+    except Exception as e:
+        log('Could not check live status:', type(e).__name__, e)
+        return False
+
+
+def capture_loop(items: queue.Queue):
+    attempt = 0
+    while not STOP.is_set():
+        attempt += 1
+        proc = None
+        try:
+            STATE.set_status('Подключаюсь к прямому эфиру…', 'warn')
+            manifest = get_audio_manifest()
+            args = [FFMPEG, '-hide_banner', '-nostdin', '-loglevel', 'warning',
+                    '-live_start_index', '-1', '-i', manifest,
+                    '-vn', '-f', 's16le', '-ac', '1', '-ar', str(SAMPLE_RATE), '-']
+            log('Starting ffmpeg live capture, attempt', attempt)
+            proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, bufsize=0)
+            # Drain stderr in the background to prevent pipe blocking.
+            def drain_stderr(pr):
+                try:
+                    for line in iter(pr.stderr.readline, b''):
+                        if line.strip():
+                            log('ffmpeg:', line.decode('utf-8', 'replace').strip()[:500])
+                except Exception:
+                    pass
+            threading.Thread(target=drain_stderr, args=(proc,), daemon=True).start()
+            STATE.set_status('Слушаю эфир • русский перевод идёт', 'ok')
+            read_audio(proc.stdout, items)
+            log('Audio stream ended')
+            if STOP.is_set():
+                break
+            if not stream_is_live():
+                STATE.set_status('Эфир закончился. Спасибо за просмотр!', 'ended')
+                break
+            STATE.set_status('Поток переподключается…', 'warn')
+            time.sleep(1.5)
+        except Exception as e:
+            log('Capture error:', type(e).__name__, e)
+            STATE.set_status('Нет соединения с эфиром — пробую снова…', 'error')
+            time.sleep(2.5)
+        finally:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        if attempt >= 25:
+            STATE.set_status('Не удалось удержать соединение с эфиром', 'error')
+            break
+
+
+PAGE = r'''<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Живой перевод эфира</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0f16; --panel:#121927; --edge:#253148; --text:#f4f7fb; --muted:#94a3b8; --green:#5ee39c; --amber:#ffca6b; --red:#ff7f7f; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: radial-gradient(1100px 600px at 50% -20%, #19345a 0%, var(--bg) 60%); color: var(--text); font-family: "Segoe UI", system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; overflow: hidden; }
+  header { flex: 0 0 auto; padding: 14px 18px 10px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--edge); background: rgba(11,15,22,.72); backdrop-filter: blur(10px); }
+  #dot { width: 10px; height: 10px; border-radius: 50%; background: var(--amber); box-shadow: 0 0 0 3px rgba(255,202,107,.15); flex: 0 0 auto; }
+  #dot.ok { background: var(--green); box-shadow: 0 0 0 3px rgba(94,227,156,.15); }
+  #dot.error { background: var(--red); }
+  #dot.ended { background: var(--muted); }
+  #status { font-weight: 650; font-size: 15px; line-height: 1.25; }
+  header small { display: block; color: var(--muted); font-weight: 400; font-size: 12px; margin-top: 2px; }
+  #feed { flex: 1 1 auto; overflow-y: auto; padding: 12px 18px 4px; scrollbar-width: thin; scrollbar-color: #33425f transparent; }
+  .row { border-left: 2px solid #29416d; padding: 2px 0 10px 12px; margin: 0 0 11px; }
+  .row .ru { font-size: 17px; line-height: 1.35; }
+  .row .en { font-size: 12.5px; line-height: 1.35; color: var(--muted); margin-top: 3px; }
+  .row .time { font-size: 11px; color: #65758f; float: right; margin-left: 8px; }
+  #empty { color: var(--muted); font-size: 14px; line-height: 1.5; padding: 10px 2px; }
+  #caption { flex: 0 0 auto; padding: 14px 18px 18px; margin: 0 10px 10px; border-radius: 16px; background: rgba(18,25,39,.93); border: 1px solid var(--edge); box-shadow: 0 -12px 35px rgba(0,0,0,.3); }
+  #live-label { font: 700 11px/1.2 "Segoe UI", sans-serif; letter-spacing: .12em; color: var(--green); text-transform: uppercase; margin-bottom: 7px; }
+  #ru-main { font-size: clamp(23px, 3.25vmin, 44px); line-height: 1.23; font-weight: 650; letter-spacing: -.005em; overflow-wrap: anywhere; }
+  #en-main { font-size: clamp(12px, 1.35vmin, 17px); line-height: 1.4; color: var(--muted); margin-top: 9px; min-height: 1.4em; }
+  #caption.pending #ru-main { color: var(--muted); font-weight: 450; font-size: clamp(18px, 2.2vmin, 28px); }
+  @media (max-width: 620px) { header { padding: 12px 12px 9px; } #feed { padding: 10px 12px 4px; } #caption { margin: 0 6px 6px; padding: 12px 12px 14px; } .row .ru { font-size: 16px; } }
+</style>
+</head>
+<body>
+<header>
+  <span id="dot"></span>
+  <div><span id="status">Подключаюсь…</span><small>EN → RU · живые субтитры · задержка около 10–15 секунд от речи в эфире</small></div>
+</header>
+<div id="feed"><div id="empty">Перевод появится здесь, как только в эфире зазвучит речь.</div></div>
+<footer id="caption" class="pending">
+  <div id="live-label">Перевод эфира</div>
+  <div id="ru-main">Слушаю…</div>
+  <div id="en-main"></div>
+</footer>
+<script>
+let seen = new Set();
+let newestId = 0;
+const $ = id => document.getElementById(id);
+const feed = $('feed'), dot = $('dot'), caption = $('caption');
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+function addRow(s) {
+  const row = el('div', 'row'); row.dataset.id = String(s.id);
+  const time = el('span', 'time', s.at || '');
+  const ru = el('div', 'ru', s.ru || ''); ru.prepend(time);
+  const en = el('div', 'en', s.en || '');
+  row.append(ru, en); feed.appendChild(row);
+}
+function render(data) {
+  $('status').textContent = data.status || '';
+  dot.className = data.level === 'ok' ? 'ok' : (data.level === 'error' ? 'error' : (data.level === 'ended' ? 'ended' : ''));
+  const segs = data.segments || [];
+  if ((data.seq || 0) < newestId) { seen.clear(); newestId = 0; feed.replaceChildren(); }
+  if (segs.length) {
+    $('empty')?.remove();
+    for (const s of segs) if (!seen.has(s.id)) { seen.add(s.id); addRow(s); }
+    while (feed.querySelectorAll('.row').length > 16) feed.querySelector('.row')?.remove();
+    const newest = segs[segs.length - 1];
+    if (newest.id !== newestId) {
+      newestId = newest.id;
+      $('ru-main').textContent = newest.ru || '…';
+      $('en-main').textContent = newest.en || '';
+      caption.classList.remove('pending');
+      feed.scrollTop = feed.scrollHeight;
+    }
+  }
+}
+async function poll() {
+  try {
+    const r = await fetch('/api/state', {cache:'no-store'});
+    if (r.ok) render(await r.json());
+  } catch (e) { $('status').textContent = 'Нет связи с переводчиком…'; }
+  setTimeout(poll, 650);
+}
+poll();
+</script>
+</body>
+</html>
+'''
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'LiveTranslate/1.0'
+
+    def log_message(self, fmt, *args):  # keep stdout mine only
+        return
+
+    def send_body(self, body: bytes, ctype: str, code: int = 200):
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path == '/':
+            self.send_body(PAGE.encode('utf-8'), 'text/html; charset=utf-8')
+        elif path == '/api/state':
+            self.send_body(json.dumps(STATE.snapshot(), ensure_ascii=False).encode('utf-8'),
+                           'application/json; charset=utf-8')
+        elif path == '/health':
+            self.send_body(json.dumps({'ok': True, 'status': STATE.status}, ensure_ascii=False).encode('utf-8'),
+                           'application/json; charset=utf-8')
+        else:
+            self.send_body(b'Not found', 'text/plain; charset=utf-8', 404)
+
+
+def start_http():
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, name='subtitles-http', daemon=True).start()
+    return server
+
+
+def main():
+    log('Starting live translator for', URL)
+    log('Board:', f'http://{HOST}:{PORT}/')
+    server = start_http()
+    worker = SpeechWorker()
+    try:
+        try:
+            worker.start()
+        except Exception as e:
+            STATE.set_status('Локальное распознавание не запустилось', 'error')
+            log('Worker start failed:', type(e).__name__, e)
+            raise
+        items = queue.Queue(maxsize=24)
+        threading.Thread(target=processor, args=(items, worker), name='subtitles-processor', daemon=True).start()
+        capture_loop(items)
+        items.put(None)
+        # Let the last utterance finish and reach the page.
+        time.sleep(3)
+    except KeyboardInterrupt:
+        log('Interrupted')
+    except Exception as e:
+        log('Fatal:', type(e).__name__, e)
+        STATE.set_status('Ошибка перевода: ' + str(e)[:200], 'error')
+        time.sleep(2)
+    finally:
+        STOP.set()
+        worker.stop()
+        server.shutdown()
+        server.server_close()
+        STATE.set_status('Перевод остановлен', 'ended')
+        log('Stopped')
+
+
+if __name__ == '__main__':
+    fatal = threading.Event()
+
+    def on_signal(signum, frame):
+        STOP.set()
+        raise KeyboardInterrupt
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, on_signal)
+        except Exception:
+            pass
+    main()

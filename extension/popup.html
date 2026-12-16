@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RU Live Voice</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="popup">
+    <header>
+      <div class="brand"><span class="brand-mark">RU</span><h1>Live Voice</h1></div>
+      <span class="badge">нейроголос</span>
+    </header>
+
+    <div id="status" class="status loading">Проверяю локальный переводчик…</div>
+
+    <section class="card">
+      <label class="switch-row">
+        <span>
+          <strong>Озвучивать на русском</strong>
+          <small>Живой русский голос с интонациями, а не робот</small>
+        </span>
+        <input id="voiceEnabled" type="checkbox" class="switch">
+      </label>
+      <label class="switch-row">
+        <span>
+          <strong>Приглушать оригинал</strong>
+          <small>При выключенном голосе звук вернётся</small>
+        </span>
+        <input id="muteOriginal" type="checkbox" class="switch">
+      </label>
+      <label class="switch-row no-border">
+        <span>
+          <strong>Субтитры поверх видео</strong>
+          <small>Русский перевод и английская фраза</small>
+        </span>
+        <input id="showSubtitles" type="checkbox" class="switch">
+      </label>
+    </section>
+
+    <section class="card fields">
+      <label for="voice">Голос</label>
+      <select id="voice">
+        <option value="baya">Baya — энергичная, живая (женский)</option>
+      </select>
+      <div id="voiceHint" class="hint"></div>
+
+      <div class="range-head"><label for="emotion">Выразительность</label><span id="emotionValue">Живо</span></div>
+      <input id="emotion" type="range" min="0" max="3" step="1">
+
+      <div class="range-head"><label for="rate">Скорость речи</label><span id="rateValue">1.05×</span></div>
+      <input id="rate" type="range" min="0.8" max="1.5" step="0.05">
+
+      <div class="range-head"><label for="volume">Громкость</label><span id="volumeValue">100%</span></div>
+      <input id="volume" type="range" min="0.2" max="1" step="0.05">
+    </section>
+
+    <button id="testVoice" type="button" class="test-button">Проверить голос</button>
+
+    <section class="now">
+      <div class="eyebrow">Сейчас в эфире</div>
+      <div id="nowRu">—</div>
+      <div id="nowEn"></div>
+    </section>
+
+    <p class="footnote">Нейроголос Silero v5.6, 48 кГц: вопросы, восклицания, нажим на слова. Работает на этом эфире YouTube с запущенным локальным переводчиком DSH. Задержка перевода обычно 10–15 секунд.</p>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

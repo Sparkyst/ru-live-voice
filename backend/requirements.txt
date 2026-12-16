@@ -1,0 +1,7 @@
+sherpa-onnx==2.0.4
+onnxruntime==1.32.0
+numpy==2.4.4
+soundfile==0.14.0
+num2words==0.5.14
+yt-dlp==2026.10.26
+imageio-ffmpeg==0.8.2

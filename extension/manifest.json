@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "RU Live Voice — русский голос для эфира",
+  "version": "0.3.0",
+  "description": "Нейроголос с интонациями озвучивает русский перевод YouTube-эфира. Работает в Chrome и Яндекс Браузере. Субтитры и голос поверх видео.",
+  "permissions": ["storage"],
+  "host_permissions": ["http://127.0.0.1:48765/*", "http://127.0.0.1:48766/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["content.js"],
+      "css": ["overlay.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "RU Live Voice — русский голос эфира",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RU Live Voice — русский перевод и голос для YouTube в Chrome и Яндекс Браузере</title>
+  <meta name="description" content="RU Live Voice — бесплатное расширение для Chrome и Яндекс Браузера: живой русский перевод и нейроголос поверх YouTube-эфира. Установщик для Windows.">
+  <link rel="icon" href="icon128.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="glow glow-one"></div>
+  <div class="glow glow-two"></div>
+
+  <header class="nav">
+    <a class="brand" href="./" aria-label="RU Live Voice — главная">
+      <img src="icon128.png" width="40" height="40" alt="">
+      <span>RU Live Voice</span>
+    </a>
+    <nav class="nav-links" aria-label="Разделы страницы">
+      <a href="#how">Как переводит</a>
+      <a href="#install">Установка</a>
+      <a href="#limits">Ограничения</a>
+      <a class="nav-github" href="https://github.com/Sparkyst/ru-live-voice" rel="noopener">GitHub ↗</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="hero-copy">
+        <div class="eyebrow"><span class="pulse"></span> Beta 0.3.0 · Windows · Chrome + Яндекс Браузер</div>
+        <h1>YouTube-эфир<br><span class="grad">по-русски.</span><br>Голосом и субтитрами.</h1>
+        <p class="lead">Расширение для Chrome и Яндекс Браузера, которое слушает англоязычную речь и озвучивает её живым нейроголосом с русскими интонациями. Локальный движок, без облачного аккаунта и подписки.</p>
+        <div class="actions">
+          <a class="button button-primary" href="https://github.com/Sparkyst/ru-live-voice/releases/latest/download/RULiveVoice-Setup.exe" rel="noopener">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M11 4h2v8.2l3.1-3.1 1.4 1.4L12 16l-5.5-5.5 1.4-1.4L11 12.2V4Zm-6 14h14v2H5v-2Z"/></svg>
+            Скачать установщик
+          </a>
+          <a class="button button-ghost" href="https://github.com/Sparkyst/ru-live-voice/releases/latest/download/RULiveVoice-Installer-Files.zip" rel="noopener">ZIP без EXE</a>
+        </div>
+        <div class="meta-row">
+          <span><strong>.exe ~ 2 МБ</strong> · модели докачиваются при установке</span>
+          <span>Исходники и релизы на <a href="https://github.com/Sparkyst/ru-live-voice" rel="noopener">GitHub</a></span>
+        </div>
+      </div>
+
+      <div class="hero-card" aria-hidden="true">
+        <div class="card-top">
+          <span class="dots"><i></i><i></i><i></i></span>
+          <span class="card-title">RU Live Voice</span>
+          <span class="live-pill">● LIVE</span>
+        </div>
+        <div class="video-stage">
+          <div class="frame"></div>
+          <div class="play">▶</div>
+          <div class="caption-box">
+            <div class="caption-ru">Сегодня я покажу, как за несколько минут создать <em>настоящий</em> фильм.</div>
+            <div class="caption-en">Today I'll show you how to create a real film in minutes.</div>
+          </div>
+        </div>
+        <div class="voice-row">
+          <div class="wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          <div><span class="voice-name">Baya</span><span class="voice-sub">нейроголос Silero</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="features">
+      <article class="feature">
+        <div class="feature-icon">🗣</div>
+        <h3>Живая озвучка</h3>
+        <p>Не плоский SAPI-голос: нейросеть Silero v5.6 делает вопросительные и восклицательные интонации, паузы и нажим на значимые слова. Пять голосов и регулятор выразительности.</p>
+      </article>
+      <article class="feature">
+        <div class="feature-icon">字</div>
+        <h3>Субтитры поверх видео</h3>
+        <p>Крупный русский перевод и английский оригинал прямо на плеере. Можно выключить голос и читать, или слушать без субтитров.</p>
+      </article>
+      <article class="feature">
+        <div class="feature-icon">⌂</div>
+        <h3>Локальный движок</h3>
+        <p>Распознавание речи и синтез голоса идут на вашем ПК. Звук эфира не загружается на сервер. Только текст перевода отправляется в публичный переводчик.</p>
+      </article>
+    </section>
+
+    <section id="how" class="section">
+      <div class="section-head">
+        <div class="eyebrow">Что под капотом</div>
+        <h2>За счёт чего он переводит</h2>
+        <p>Расширение — только пульт и плеер. Сам перевод делает локальный движок из четырёх шагов.</p>
+      </div>
+      <div class="pipeline">
+        <div class="pipe-step"><span class="num">01</span><div><strong>Захват звука эфира</strong><p><code>yt-dlp</code> получает аудиопоток YouTube в высоком качестве, <code>ffmpeg</code> превращает его в PCM 16 кГц.</p></div><span class="tag local">локально</span></div>
+        <div class="pipe-step"><span class="num">02</span><div><strong>Распознавание английской речи</strong><p>Нейросеть <strong>SenseVoice</strong> (sherpa-onnx, int8) переводит звук в текст небольшими фразами по 1–5 секунд.</p></div><span class="tag local">локально</span></div>
+        <div class="pipe-step"><span class="num">03</span><div><strong>Перевод текста на русский</strong><p>Текст уходит в публичный веб-эндпоинт перевода Google <code>clients5.google.com</code>; резервный сервис — MyMemory.</p></div><span class="tag cloud">интернет</span></div>
+        <div class="pipe-step"><span class="num">04</span><div><strong>Нейроголос и субтитры</strong><p><strong>Silero v5.6</strong> (ONNX, 48 кГц) синтезирует речь за доли секунды. Расширение проигрывает WAV и рисует текст поверх видео.</p></div><span class="tag local">локально</span></div>
+      </div>
+      <p class="note">Итог: голос звучит примерно через 10–15 секунд после английской фразы. Это не идеальный синхронный дубляж, а живой перевод-субтитры с озвучкой. Имена и термины иногда распознаются с ошибками.</p>
+    </section>
+
+    <section class="section alt">
+      <div class="section-head">
+        <div class="eyebrow">Что устанавливается</div>
+        <h2>Один установщик — всё своё</h2>
+        <p>Ничего не нужно ставить вручную, кроме одного действия в браузере, которого требуют правила Chrome и Яндекса для локальных расширений.</p>
+      </div>
+      <div class="install-grid">
+        <div class="panel">
+          <h3>Установщик кладёт</h3>
+          <ul class="check-list">
+            <li>Расширение <strong>RU Live Voice 0.3.0</strong> для Chrome и Яндекс Браузера</li>
+            <li>Изолированный Python 3.11 + нужные библиотеки</li>
+            <li>Модель распознавания речи SenseVoice (≈ 230 МБ)</li>
+            <li>Нейроголос Silero v5.6 RU (≈ 300 МБ)</li>
+            <li>ffmpeg, yt-dlp, ярлыки запуска на рабочем столе</li>
+          </ul>
+        </div>
+        <div class="panel warning-panel">
+          <h3>Что нужно знать</h3>
+          <ul class="check-list">
+            <li>Только <strong>Windows 10/11 x64</strong></li>
+            <li>Интернет при установке и ~1 ГБ свободного места</li>
+            <li>Установщик не подписан сертификатом: SmartScreen может спросить подтверждение</li>
+            <li>Один раз нужно включить «Режим разработчика» и нажать «Загрузить распакованное расширение»</li>
+            <li>Сейчас это <strong>не публикация в Chrome Web Store / Яндекс Дополнениях</strong>, а beta-установка с GitHub</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="section">
+      <div class="section-head">
+        <div class="eyebrow">Пошагово</div>
+        <h2>Установка за четыре шага</h2>
+      </div>
+      <ol class="steps">
+        <li><div class="step-num">1</div><div><h3>Скачайте и запустите установщик</h3><p>Ссылка <a href="https://github.com/Sparkyst/ru-live-voice/releases/latest/download/RULiveVoice-Setup.exe" rel="noopener">RULiveVoice-Setup.exe</a> всегда ведёт на последний релиз. Если SmartScreen покажет предупреждение: «Подробнее» → «Всё равно запустить». Код установщика открыт в репозитории.</p></div></li>
+        <li><div class="step-num">2</div><div><h3>Дождитесь загрузки движка и моделей</h3><p>Установщик скачает около 600 МБ (Python-зависимости и модели) и создаст папку <code>%LOCALAPPDATA%\RULiveVoice</code>. Время зависит от скорости интернета — обычно 5–15 минут.</p></div></li>
+        <li><div class="step-num">3</div><div><h3>Включите расширение в браузере</h3><p>Установщик сам откроет страницы расширений Chrome и/или Яндекс Браузера. Включите «Режим разработчика», нажмите «Загрузить распакованное расширение», вставьте путь из буфера обмена (Ctrl+V) и выберите папку <code>extension</code>.</p></div></li>
+        <li><div class="step-num">4</div><div><h3>Запустите переводчик</h3><p>Дважды кликните ярлык «RU Live Voice — запустить переводчик» на рабочем столе. Не закрывайте его окно. Откройте эфир в браузере с расширением: голос и субтитры начнутся автоматически.</p></div></li>
+      </ol>
+      <div class="callout">
+        <strong>Свой эфир.</strong> По умолчанию переводчик настроен на <a href="https://www.youtube.com/watch?v=38f14vHSCFo" rel="noopener">этот ролик</a>. Чтобы переводить другой прямой эфир, замените <code>youtube_url</code> в <code>%LOCALAPPDATA%\RULiveVoice\app\config.json</code> и перезапустите переводчик. Поддерживаются публичные прямые трансляции YouTube, для которых доступен HLS-аудиопоток.
+      </div>
+    </section>
+
+    <section id="limits" class="section alt">
+      <div class="section-head">
+        <div class="eyebrow">Без звёздочек</div>
+        <h2>Ограничения beta-версии</h2>
+      </div>
+      <ul class="limit-list">
+        <li>Только Windows и только прямые эфиры YouTube. Обычные видео и трансляции других платформ пока не поддержаны.</li>
+        <li>Задержка 10–15 секунд и возможные ошибки машинного распознавания/перевода. Перевод фразы может быть неточным.</li>
+        <li>Перевод текста зависит от публичного эндпоинта Google. При его недоступности используется MyMemory; качество и лимиты не гарантируются.</li>
+        <li>Это не официальное дополнение магазинов Chrome/Яндекс. Для установки нужен режим разработчика. Покупать аккаунты или платить за подписку не нужно.</li>
+        <li>Не аффилировано с YouTube, Google, Яндекс или Higgsfield AI. Названия принадлежат их владельцам.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>
+    <div class="brand small"><img src="icon128.png" width="28" height="28" alt=""><span>RU Live Voice</span></div>
+    <p>Локальный перевод и нейроголос для YouTube-эфиров. <a href="https://github.com/Sparkyst/ru-live-voice" rel="noopener">Исходники на GitHub</a> · <a href="https://github.com/Sparkyst/ru-live-voice/releases" rel="noopener">Релизы</a></p>
+  </footer>
+</body>
+</html>
