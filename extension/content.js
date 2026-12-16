@@ -955,11 +955,10 @@ function rulvVodPlaybackRate(ttsDuration, slot) {
           leavePageMode(true);
           return false;
         }
-        try {
-          pageAudioContext = new AudioContextCtor({ sampleRate: 16000 });
-        } catch (_) {
-          pageAudioContext = new AudioContextCtor();
-        }
+        // Native sample rate: the user's original audio also flows through this
+        // context, so forcing 16 kHz would muffle it. PCM is resampled to 16 kHz
+        // in resampleTo16k() before it goes to the engine.
+        pageAudioContext = new AudioContextCtor();
       }
       if (pageAudioContext.state !== 'running') {
         try { await pageAudioContext.resume(); } catch (_) {}
