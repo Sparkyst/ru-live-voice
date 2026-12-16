@@ -143,10 +143,32 @@ function onReady() {
     });
 
     $('testVoice').addEventListener('click', testNeuralVoice);
+    $('engineStart').addEventListener('click', () => engineCommand('start'));
+    $('engineStop').addEventListener('click', () => engineCommand('stop'));
   });
 
   pollBridge();
   setInterval(pollBridge, 1000);
+}
+
+let engineNote = '';
+
+function engineCommand(cmd) {
+  engineNote = cmd === 'start' ? 'Запускаю переводчик… (до минуты)' : 'Останавливаю…';
+  $('status').textContent = engineNote;
+  $('status').className = 'status loading';
+  chrome.runtime.sendMessage({ type: 'native', cmd }, (reply) => {
+    const err = chrome.runtime.lastError;
+    if (err || !reply || !reply.ok) {
+      const noHost = !reply || reply.noHost;
+      engineNote = noHost
+        ? 'Автозапуск недоступен: запустите ярлык «RU Live Voice - запустить переводчик» или переустановите RU Live Voice.'
+        : 'Не удалось: ' + ((reply && reply.error) || (err && err.message) || 'нет ответа');
+    } else if (cmd === 'stop') {
+      engineNote = 'Переводчик остановлен.';
+    }
+    pollBridge();
+  });
 }
 
 async function pollBridge() {
@@ -155,6 +177,9 @@ async function pollBridge() {
     const response = await fetch(STATE_URL + '?t=' + Date.now(), { cache: 'no-store' });
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const state = await response.json();
+    engineNote = '';
+    $('engineStart').hidden = true;
+    $('engineStop').hidden = false;
     status.textContent = state.status || 'Переводчик на связи';
     status.className = 'status ' + (state.level === 'ok' ? 'ok' : state.level === 'ended' ? 'ended' : state.level === 'error' ? 'error' : 'loading');
 
@@ -163,8 +188,10 @@ async function pollBridge() {
     $('nowRu').textContent = last ? (last.ru || '—') : 'Новых реплик пока нет';
     $('nowEn').textContent = last && last.en ? last.en : '';
   } catch (_) {
-    status.textContent = 'Локальный переводчик не отвечает (127.0.0.1:48765)';
-    status.className = 'status error';
+    $('engineStart').hidden = false;
+    $('engineStop').hidden = true;
+    status.textContent = engineNote || 'Переводчик выключен. Он запустится сам, когда вы откроете прямой эфир YouTube.';
+    status.className = 'status ' + (engineNote ? 'loading' : 'ended');
     $('nowRu').textContent = '—';
     $('nowEn').textContent = '';
   }

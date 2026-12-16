@@ -14,6 +14,10 @@
     </header>
 
     <div id="status" class="status loading">Проверяю локальный переводчик…</div>
+    <div class="engine-row">
+      <button id="engineStart" type="button" class="engine-button">Запустить переводчик</button>
+      <button id="engineStop" type="button" class="engine-button ghost">Остановить</button>
+    </div>
 
     <section class="card">
       <label class="switch-row">
@@ -64,7 +68,7 @@
       <div id="nowEn"></div>
     </section>
 
-    <p class="footnote">Нейроголос Silero v5.6, 48 кГц: вопросы, восклицания, нажим на слова. Работает на этом эфире YouTube с запущенным локальным переводчиком DSH. Задержка перевода обычно 10–15 секунд.</p>
+    <p class="footnote">Нейроголос Silero v5.6, 48 кГц: вопросы, восклицания, нажим на слова. Переводчик запускается сам, когда вы открываете прямой эфир YouTube, и выключается через 5 минут без эфира. Задержка перевода обычно 10–15 секунд.</p>
   </main>
   <script src="popup.js"></script>
 </body>

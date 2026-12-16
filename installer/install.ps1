@@ -16,6 +16,7 @@ param(
 if ($env:RULIVE_NO_LAUNCH -eq '1') { $NoLaunch = $true }
 if ($env:RULIVE_NO_OPEN -eq '1') { $NoOpen = $true }
 if ($env:RULIVE_NO_SHORTCUTS -eq '1') { $NoShortcuts = $true }
+if ($env:RULIVE_SKIP_BACKEND -eq '1') { $SkipBackend = $true }
 if ($UvPath -eq '' -and $env:RULIVE_UV_PATH) { $UvPath = $env:RULIVE_UV_PATH }
 
 $ErrorActionPreference = 'Stop'
@@ -277,6 +278,36 @@ $stopPs = @(
 )
 [System.IO.File]::WriteAllText((Join-Path $InstallDir 'stop_backend.ps1'), ($stopPs -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($true)))
 
+# Native messaging: lets the extension start/stop the engine by itself.
+try {
+    $nativeDir = Join-Path $InstallDir 'native'
+    New-Item -ItemType Directory -Path $nativeDir -Force | Out-Null
+    $hostCmd = Join-Path $nativeDir 'rulv_host.cmd'
+    $hostLines = @(
+        '@echo off',
+        '"%~dp0..\venv\Scripts\python.exe" -u "%~dp0..\app\native_host.py" %*'
+    )
+    [System.IO.File]::WriteAllText($hostCmd, ($hostLines -join "`r`n") + "`r`n", (New-Object System.Text.ASCIIEncoding))
+    $hostManifest = Join-Path $nativeDir 'com.rulivevoice.launcher.json'
+    $manifestObj = [ordered]@{
+        name = 'com.rulivevoice.launcher'
+        description = 'RU Live Voice engine launcher'
+        path = $hostCmd
+        type = 'stdio'
+        allowed_origins = @('chrome-extension://lmikhbmcfkgdfnahliaahoakgfjghlhh/')
+    }
+    [System.IO.File]::WriteAllText($hostManifest, ($manifestObj | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+    foreach ($key in @('HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.rulivevoice.launcher',
+                       'HKCU:\Software\Chromium\NativeMessagingHosts\com.rulivevoice.launcher',
+                       'HKCU:\Software\Yandex\YandexBrowser\NativeMessagingHosts\com.rulivevoice.launcher')) {
+        New-Item -Path $key -Force | Out-Null
+        Set-Item -Path $key -Value $hostManifest
+    }
+    Say '  автозапуск из браузера настроен (переводчик стартует сам при открытии эфира).' 'Green'
+} catch {
+    Say ('  не удалось настроить автозапуск: ' + $_.Exception.Message + '. Используйте ярлык запуска.') 'Yellow'
+}
+
 if (-not $NoShortcuts) {
     try {
         $desktop = [Environment]::GetFolderPath('Desktop')
@@ -342,7 +373,8 @@ Write-Host '  3. Вставьте путь в поле папки (Ctrl+V — о
 Write-Host ('     ' + $destExt) -ForegroundColor White
 Write-Host '  4. Если рядом в списке осталась старая версия RU Live Voice — удалите её.'
 Write-Host ''
-Write-Host 'Запуск перевода: ярлык «RU Live Voice - запустить переводчик» на рабочем столе.' -ForegroundColor White
+Write-Host 'Дальше ничего запускать не нужно: откройте прямой эфир YouTube — переводчик стартует сам.' -ForegroundColor White
+Write-Host 'Запасной вариант: ярлык «RU Live Voice - запустить переводчик» на рабочем столе.'
 Write-Host 'Он запускает локальный движок (окно с логами нельзя закрывать во время просмотра).'
 Write-Host 'Остановка: ярлык «RU Live Voice - остановить» или Ctrl+C в окне движка.'
 Write-Host 'Эфир выбирать не нужно: переводчик берёт прямой эфир из активной вкладки YouTube.'

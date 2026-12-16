@@ -204,3 +204,10 @@ input[type="range"] {
 #nowEn { margin-top: 5px; color: var(--muted); font-size: 11.5px; line-height: 1.4; }
 
 .footnote { margin: 0; color: #788ba7; font-size: 11px; line-height: 1.45; }
+
+.engine-row { display: flex; gap: 8px; margin: 8px 0 4px; }
+.engine-button { flex: 1; padding: 8px 10px; border-radius: 10px; border: 1px solid rgba(255,255,255,.14);
+  background: rgba(124,92,255,.22); color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
+.engine-button:hover { background: rgba(124,92,255,.34); }
+.engine-button.ghost { background: transparent; }
+.engine-button[hidden] { display: none; }

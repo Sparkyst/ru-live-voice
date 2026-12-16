@@ -176,15 +176,21 @@ class Target:
         self.video_id = video_id
         self.gen = 0
         self.proc = None
+        self.last_focus_at = 0.0
 
     def get(self):
         with self.lock:
             return self.video_id, self.gen
 
-    def request(self, video_id: str) -> bool:
+    def request(self, video_id: str, focus: bool = True) -> bool:
         if not VIDEO_ID_RE.match(video_id or ''):
             return False
         with self.lock:
+            now = time.time()
+            if focus:
+                self.last_focus_at = now
+            elif now - self.last_focus_at < 10:
+                return False  # a focused window spoke recently: it wins
             if video_id == self.video_id:
                 return False
             self.video_id = video_id
@@ -214,6 +220,28 @@ class Target:
 
 STATE = State()
 TARGET = Target(VIDEO_ID)
+
+# Started from the browser (native messaging): stop when nobody watches.
+AUTOSTOP_SEC = float(os.environ.get('RULIVE_AUTOSTOP_SEC') or 0)
+LAST_ALIVE = [time.time()]
+
+
+def autostop_watchdog():
+    while not STOP.is_set():
+        time.sleep(5)
+        idle = time.time() - LAST_ALIVE[0]
+        if idle > AUTOSTOP_SEC:
+            log('No live stream playing for %ds - stopping (engine was started from the browser)' % idle)
+            STATE.set_status('Переводчик выключен: эфир не смотрят', 'ended')
+            STOP.set()
+            with TARGET.lock:
+                proc = TARGET.proc
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            return
 
 
 class SpeechWorker:
@@ -628,9 +656,13 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/api/state':
             # Only the extension may switch streams: a custom header cannot be sent
             # cross-origin by ordinary web pages without a CORS preflight we never allow.
-            watch = (urllib.parse.parse_qs(parts.query).get('watch') or [''])[0]
-            if watch and self.headers.get('X-RULV') == '1':
-                TARGET.request(watch)
+            if self.headers.get('X-RULV') == '1':
+                q = urllib.parse.parse_qs(parts.query)
+                if q.get('alive'):
+                    LAST_ALIVE[0] = time.time()
+                watch = (q.get('watch') or [''])[0]
+                if watch:
+                    TARGET.request(watch, focus=bool(q.get('focus')))
             self.send_body(json.dumps(STATE.snapshot(), ensure_ascii=False).encode('utf-8'),
                            'application/json; charset=utf-8')
         elif path == '/health':
@@ -651,6 +683,9 @@ def main():
     log('Starting live translator for', URL or 'the live stream open in the browser tab')
     log('Board:', f'http://{HOST}:{PORT}/')
     server = start_http()
+    if AUTOSTOP_SEC > 0:
+        log('Auto-stop after %ds without a playing live stream' % AUTOSTOP_SEC)
+        threading.Thread(target=autostop_watchdog, name='autostop', daemon=True).start()
     worker = SpeechWorker()
     try:
         try:

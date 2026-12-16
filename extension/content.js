@@ -39,6 +39,7 @@
   let mutedByUs = false;
   let originalMuted = null;
   let bridgeVideoId = null;
+  let notice = '';
 
   // ---------- page recognition -------------------------------------------
 
@@ -104,6 +105,15 @@
   }
 
   function renderOverlay() {
+    if (notice && settings.showSubtitles && currentVideoId() && (isLivePage() || isTargetPage())) {
+      if (!ensureOverlay()) return;
+      ruEl.textContent = notice;
+      enEl.textContent = '';
+      enEl.style.display = 'none';
+      overlay.classList.remove('rulv-hidden');
+      attachOverlay();
+      return;
+    }
     if (!isTargetPage() || !settings.showSubtitles || !latest) {
       if (overlay) overlay.classList.add('rulv-hidden');
       return;
@@ -284,16 +294,38 @@
 
   // ---------- state polling ---------------------------------------------
 
-  // Ask the local engine to follow the stream in this tab, but only from the
-  // tab the user is actually looking at (avoids two tabs fighting).
-  function watchRequest() {
+  // YouTube marks live broadcasts in the player; the engine double-checks with yt-dlp.
+  function isLivePage() {
     try {
-      if (document.visibilityState !== 'visible' || !document.hasFocus()) return '';
-      const id = currentVideoId();
-      return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : '';
+      const player = document.getElementById('movie_player');
+      if (player && player.classList.contains('ytp-live')) return true;
+      const badge = document.querySelector('.ytp-live-badge');
+      return !!(badge && badge.offsetParent !== null);
     } catch (_) {
-      return '';
+      return false;
     }
+  }
+
+  // What this tab tells the engine on every poll:
+  //  watch - follow the stream in this tab (visible tab; the focused window wins),
+  //  alive - a live stream is playing here, keep an auto-started engine running,
+  //  live  - a live stream is playing and the engine may be started automatically.
+  function pollInfo() {
+    const info = { watch: '', focus: false, alive: false, live: false };
+    try {
+      const id = currentVideoId();
+      if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return info;
+      const playing = !isVideoPaused();
+      const live = isLivePage();
+      const focus = document.hasFocus();
+      if (document.visibilityState === 'visible' && (focus || playing)) {
+        info.watch = id;
+        info.focus = focus;
+      }
+      info.alive = playing && (live || id === bridgeVideoId);
+      info.live = playing && live;
+    } catch (_) {}
+    return info;
   }
 
   function sendGetState() {
@@ -303,7 +335,7 @@
           resolve({ ok: false, error: 'Контекст расширения обновляется — перезагрузи страницу.' });
           return;
         }
-        chrome.runtime.sendMessage({ type: 'getState', watch: watchRequest() }, (response) => {
+        chrome.runtime.sendMessage({ type: 'getState', ...pollInfo() }, (response) => {
           const lastError = chrome.runtime.lastError;
           if (lastError) resolve({ ok: false, error: lastError.message });
           else resolve(response || { ok: false, error: 'Нет ответа от фоновой службы' });
@@ -391,7 +423,21 @@
   async function pollState() {
     const response = await sendGetState();
     if (response && response.ok && response.state) {
-      onState(response.state);
+      const st = response.state;
+      // Short hint until the first phrase of this stream arrives.
+      notice = (isTargetPage() && !(st.segments && st.segments.length) && st.level !== 'ok')
+        ? 'RU Live Voice: ' + (st.status || 'подключаюсь…') : '';
+      onState(st);
+    } else {
+      const engine = response && response.engine;
+      if (engine && engine.ok && (engine.starting || engine.running)) {
+        notice = 'RU Live Voice: запускаю переводчик… (первый запуск — до минуты)';
+      } else if (engine && !engine.ok && !engine.noHost && engine.error) {
+        notice = 'RU Live Voice: ' + engine.error;
+      } else {
+        notice = '';
+      }
+      renderOverlay();
     }
 
     setTimeout(pollState, POLL_MS);

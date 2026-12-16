@@ -6,7 +6,7 @@
 #   RULIVE_VERSION (git tag, default below), RULIVE_NO_OPEN=1, RULIVE_NO_SHORTCUTS=1, RULIVE_SKIP_BACKEND=1
 set -euo pipefail
 
-VERSION="${RULIVE_VERSION:-v0.3.2}"
+VERSION="${RULIVE_VERSION:-v0.4.0}"
 REPO="Sparkyst/ru-live-voice"
 INSTALL_DIR="${RULIVE_INSTALL_DIR:-$HOME/RULiveVoice}"
 UV_URL="https://github.com/astral-sh/uv/releases/download/0.12.17/uv-aarch64-apple-darwin.tar.gz"
@@ -103,6 +103,19 @@ fi
 echo 'RU Live Voice остановлен.'
 EOF
 chmod +x "$INSTALL_DIR/start_backend.command" "$INSTALL_DIR/stop_backend.command"
+# Native messaging: the extension starts/stops the engine by itself.
+mkdir -p "$INSTALL_DIR/native"
+cat > "$INSTALL_DIR/native/rulv_host.sh" <<EOF
+#!/bin/bash
+exec "$INSTALL_DIR/venv/bin/python" -u "$INSTALL_DIR/app/native_host.py" "\$@"
+EOF
+chmod +x "$INSTALL_DIR/native/rulv_host.sh"
+HOST_JSON="{\"name\":\"com.rulivevoice.launcher\",\"description\":\"RU Live Voice engine launcher\",\"path\":\"$INSTALL_DIR/native/rulv_host.sh\",\"type\":\"stdio\",\"allowed_origins\":[\"chrome-extension://lmikhbmcfkgdfnahliaahoakgfjghlhh/\"]}"
+for d in "$HOME/Library/Application Support/Google/Chrome" "$HOME/Library/Application Support/Chromium" "$HOME/Library/Application Support/Yandex/YandexBrowser"; do
+  mkdir -p "$d/NativeMessagingHosts"
+  printf '%s\n' "$HOST_JSON" > "$d/NativeMessagingHosts/com.rulivevoice.launcher.json"
+done
+say '  автозапуск из браузера настроен'
 if [ "${RULIVE_NO_SHORTCUTS:-0}" != "1" ] && [ -d "$HOME/Desktop" ]; then
   ln -sf "$INSTALL_DIR/start_backend.command" "$HOME/Desktop/RU Live Voice - запустить переводчик.command"
   ln -sf "$INSTALL_DIR/stop_backend.command" "$HOME/Desktop/RU Live Voice - остановить.command"
@@ -123,5 +136,5 @@ say 'Один раз включите расширение в Chrome (chrome://e
 say '  1. Включите «Режим разработчика».'
 say '  2. «Загрузить распакованное расширение» → в окне выбора нажмите Cmd+Shift+G,'
 say "     вставьте путь (он уже в буфере, Cmd+V): $INSTALL_DIR/extension → «Выбрать»."
-say 'Запуск: ярлык «RU Live Voice - запустить переводчик» на рабочем столе (окно Терминала не закрывать).'
-say 'Затем откройте любой прямой эфир YouTube — перевод подключится сам.'
+say 'Дальше: откройте любой прямой эфир YouTube — переводчик запустится сам.'
+say 'Запасной вариант: ярлык «RU Live Voice - запустить переводчик» на рабочем столе.'

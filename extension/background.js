@@ -4,6 +4,31 @@
 // (48766). Audio comes back as base64 WAV and is played from a Blob URL.
 const STATE_URL = 'http://127.0.0.1:48765/api/state';
 const TTS_URL = 'http://127.0.0.1:48766/synthesize';
+const NATIVE_HOST = 'com.rulivevoice.launcher';
+const START_THROTTLE_MS = 30000;
+let lastStartAt = 0;
+
+// Ask the native helper (registered by the installer) to start/stop the local engine.
+function nativeCommand(cmd) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendNativeMessage(NATIVE_HOST, { cmd }, (reply) => {
+        const err = chrome.runtime.lastError;
+        if (err) resolve({ ok: false, noHost: true, error: err.message });
+        else resolve(reply || { ok: false, error: 'empty reply' });
+      });
+    } catch (error) {
+      resolve({ ok: false, noHost: true, error: String(error) });
+    }
+  });
+}
+
+function maybeStartEngine() {
+  const now = Date.now();
+  if (now - lastStartAt < START_THROTTLE_MS) return Promise.resolve({ ok: true, starting: true, throttled: true });
+  lastStartAt = now;
+  return nativeCommand('start');
+}
 
 async function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
@@ -19,15 +44,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message) return undefined;
 
   if (message.type === 'getState') {
-    const watch = typeof message.watch === 'string' && /^[A-Za-z0-9_-]{11}$/.test(message.watch)
-      ? '&watch=' + message.watch : '';
-    fetch(STATE_URL + '?t=' + Date.now() + watch, { cache: 'no-store', headers: { 'X-RULV': '1' } })
+    let extra = '';
+    if (typeof message.watch === 'string' && /^[A-Za-z0-9_-]{11}$/.test(message.watch)) {
+      extra += '&watch=' + message.watch + (message.focus ? '&focus=1' : '');
+    }
+    if (message.alive) extra += '&alive=1';
+    fetch(STATE_URL + '?t=' + Date.now() + extra, { cache: 'no-store', headers: { 'X-RULV': '1' } })
       .then((response) => {
         if (!response.ok) throw new Error('HTTP ' + response.status);
         return response.json();
       })
       .then((state) => sendResponse({ ok: true, state }))
-      .catch((error) => sendResponse({ ok: false, error: String((error && error.message) || error) }));
+      .catch(async (error) => {
+        // Engine is not running. If a live stream is playing, start it automatically.
+        const engine = message.live ? await maybeStartEngine() : null;
+        sendResponse({ ok: false, error: String((error && error.message) || error), engine });
+      });
+    return true;
+  }
+
+  if (message.type === 'native') {
+    const cmd = ['start', 'stop', 'status'].includes(message.cmd) ? message.cmd : 'status';
+    if (cmd === 'start') lastStartAt = Date.now();
+    nativeCommand(cmd).then(sendResponse);
     return true;
   }
 
