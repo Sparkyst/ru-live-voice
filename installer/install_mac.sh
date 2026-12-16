@@ -6,7 +6,7 @@
 #   RULIVE_VERSION (git tag, default below), RULIVE_NO_OPEN=1, RULIVE_NO_SHORTCUTS=1, RULIVE_SKIP_BACKEND=1
 set -euo pipefail
 
-VERSION="${RULIVE_VERSION:-v0.4.0}"
+VERSION="${RULIVE_VERSION:-v0.4.1}"
 REPO="Sparkyst/ru-live-voice"
 INSTALL_DIR="${RULIVE_INSTALL_DIR:-$HOME/RULiveVoice}"
 UV_URL="https://github.com/astral-sh/uv/releases/download/0.12.17/uv-aarch64-apple-darwin.tar.gz"
@@ -124,14 +124,24 @@ fi
 
 step '5/5. Браузер'
 printf '%s' "$INSTALL_DIR/extension" | pbcopy 2>/dev/null || true
+GUIDE="$INSTALL_DIR/enable_extension.html"
+if [ -f "$ROOT/installer/enable_extension.html" ]; then
+  python3 - "$ROOT/installer/enable_extension.html" "$GUIDE" "$INSTALL_DIR/extension" <<'PY' 2>/dev/null || sed "s#__EXT_PATH__#$INSTALL_DIR/extension#g" "$ROOT/installer/enable_extension.html" > "$GUIDE"
+import sys; s=open(sys.argv[1],encoding='utf-8').read(); open(sys.argv[2],'w',encoding='utf-8').write(s.replace('__EXT_PATH__', sys.argv[3]))
+PY
+  [ "${RULIVE_NO_SHORTCUTS:-0}" != "1" ] && [ -d "$HOME/Desktop" ] && ln -sf "$GUIDE" "$HOME/Desktop/RU Live Voice - как включить расширение.html"
+fi
 if [ "${RULIVE_NO_OPEN:-0}" != "1" ]; then
-  open -R "$INSTALL_DIR/extension" 2>/dev/null || true
   [ -d "/Applications/Google Chrome.app" ] && open -a "Google Chrome" "chrome://extensions/" 2>/dev/null || true
   [ -d "/Applications/Yandex.app" ] && open -a "Yandex" "browser://extensions/" 2>/dev/null || true
+  [ -f "$GUIDE" ] && open "$GUIDE" 2>/dev/null || true
 fi
 
 say ''
 say 'ГОТОВО: файлы установлены.'
+say ''
+say '#####  ОСТАЛСЯ 1 ШАГ: ВКЛЮЧИТЕ РАСШИРЕНИЕ В БРАУЗЕРЕ ВРУЧНУЮ  #####'
+say "Пошаговая страница: $INSTALL_DIR/enable_extension.html"
 say 'Один раз включите расширение в Chrome (chrome://extensions) или Яндекс Браузере (browser://extensions):'
 say '  1. Включите «Режим разработчика».'
 say '  2. «Загрузить распакованное расширение» → в окне выбора нажмите Cmd+Shift+G,'

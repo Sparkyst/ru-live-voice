@@ -19,6 +19,7 @@ $cfg = '{}'
 [IO.File]::WriteAllText((Join-Path $payload 'backend\config.json'), ($cfg + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 
 Copy-Item -LiteralPath (Join-Path $root 'install.cmd') -Destination (Join-Path $stage 'install.cmd') -Force
+Copy-Item -LiteralPath (Join-Path $root 'enable_extension.html') -Destination (Join-Path $stage 'enable_extension.html') -Force
 $ps1 = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $root 'install.ps1')
 [IO.File]::WriteAllText((Join-Path $stage 'install.ps1'), $ps1, (New-Object System.Text.UTF8Encoding($true)))
 

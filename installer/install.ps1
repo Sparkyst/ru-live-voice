@@ -308,6 +308,16 @@ try {
     Say ('  не удалось настроить автозапуск: ' + $_.Exception.Message + '. Используйте ярлык запуска.') 'Yellow'
 }
 
+# Step-by-step page for the one manual step (loading the unpacked extension).
+$guide = Join-Path $InstallDir 'enable_extension.html'
+try {
+    $tpl = [System.IO.File]::ReadAllText((Join-Path $ScriptDir 'enable_extension.html'), [System.Text.Encoding]::UTF8)
+    [System.IO.File]::WriteAllText($guide, $tpl.Replace('__EXT_PATH__', $destExt), (New-Object System.Text.UTF8Encoding($false)))
+} catch {
+    Say ('  не удалось создать страницу-подсказку: ' + $_.Exception.Message) 'Yellow'
+    $guide = $null
+}
+
 if (-not $NoShortcuts) {
     try {
         $desktop = [Environment]::GetFolderPath('Desktop')
@@ -318,6 +328,7 @@ if (-not $NoShortcuts) {
         New-Shortcut -Path (Join-Path $menuDir 'RU Live Voice - запустить переводчик.lnk') -Target $startCmd -WorkingDir $InstallDir -Description 'RU Live Voice'
         $stopLnk = Join-Path $desktop 'RU Live Voice - остановить.lnk'
         New-Shortcut -Path $stopLnk -Target $stopCmd -WorkingDir $InstallDir -Description 'Остановить RU Live Voice'
+        if ($guide) { New-Shortcut -Path (Join-Path $desktop 'RU Live Voice - как включить расширение.lnk') -Target $guide -WorkingDir $InstallDir -Description 'Как включить расширение RU Live Voice в браузере' }
         Say '  ярлыки на рабочем столе и в меню Пуск созданы.' 'Green'
     } catch {
         Say ('  не удалось создать ярлыки: ' + $_.Exception.Message) 'Yellow'
@@ -354,16 +365,23 @@ if (-not $NoOpen) {
     foreach ($b in $browsers) {
         try {
             Say ('  открываю ' + $b.Name + ' → ' + $b.Url) 'Gray'
-            Start-Process -FilePath $b.Path -ArgumentList $b.Url | Out-Null
+            $openArgs = @($b.Url)
+            if ($guide) { $openArgs += ('"' + $guide + '"') }
+            Start-Process -FilePath $b.Path -ArgumentList $openArgs | Out-Null
         } catch { Say ('  не удалось открыть ' + $b.Name + ': ' + $_.Exception.Message) 'Yellow' }
     }
-    try { Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('"' + $destExt + '"') | Out-Null } catch { }
+    if ($browsers.Count -eq 0 -and $guide) { try { Start-Process -FilePath $guide | Out-Null } catch { } }
 }
 
 Write-Host ''
 Write-Host 'ГОТОВО: файлы установлены.' -ForegroundColor Green
 Write-Host ''
-Write-Host 'Осталось один раз включить расширение в браузере:' -ForegroundColor Yellow
+Write-Host '###############################################################' -ForegroundColor Yellow
+Write-Host '#  ОСТАЛСЯ 1 ШАГ: ВКЛЮЧИТЕ РАСШИРЕНИЕ В БРАУЗЕРЕ ВРУЧНУЮ       #' -ForegroundColor Yellow
+Write-Host '#  Сам браузер ставить расширения не даёт — это его защита.   #' -ForegroundColor Yellow
+Write-Host '###############################################################' -ForegroundColor Yellow
+if ($guide) { Write-Host ('Пошаговая страница открыта в браузере. Если нет — откройте: ' + $guide) -ForegroundColor White }
+Write-Host 'Коротко:' -ForegroundColor Yellow
 Write-Host '  1. В открытой вкладке Chrome / Яндекс Браузера включите «Режим разработчика».' -ForegroundColor White
 Write-Host '     - Chrome: переключатель в правом верхнем углу chrome://extensions/.'
 Write-Host '     - Яндекс: browser://extensions/ → включите режим разработчика.'
