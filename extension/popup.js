@@ -9,7 +9,8 @@ const DEFAULTS = Object.freeze({
   rate: 1.05,
   volume: 1.0,
   voice: 'baya',
-  emotion: 2
+  emotion: 2,
+  translateVod: true
 });
 const VOICES = Object.freeze([
   { id: 'baya', label: 'Baya — энергичная, живая (женский)' },
@@ -128,16 +129,19 @@ function onReady() {
     settings.voiceEnabled = settings.voiceEnabled !== false;
     settings.muteOriginal = settings.muteOriginal !== false;
     settings.showSubtitles = settings.showSubtitles !== false;
+    settings.translateVod = settings.translateVod !== false;
 
     $('voiceEnabled').checked = settings.voiceEnabled;
     $('muteOriginal').checked = settings.muteOriginal;
     $('showSubtitles').checked = settings.showSubtitles;
+    $('translateVod').checked = settings.translateVod;
     showValues();
     refreshVoiceOptions();
 
     $('voiceEnabled').addEventListener('change', (event) => putSettings({ voiceEnabled: event.target.checked }));
     $('muteOriginal').addEventListener('change', (event) => putSettings({ muteOriginal: event.target.checked }));
     $('showSubtitles').addEventListener('change', (event) => putSettings({ showSubtitles: event.target.checked }));
+    $('translateVod').addEventListener('change', (event) => putSettings({ translateVod: event.target.checked }));
 
     $('voice').addEventListener('change', (event) => {
       putSettings({ voice: event.target.value });
@@ -194,7 +198,7 @@ function engineCommand(cmd) {
 async function pollBridge() {
   const status = $('status');
   try {
-    const response = await fetch(STATE_URL + '?t=' + Date.now(), { cache: 'no-store' });
+    const response = await fetch(STATE_URL + '?_ts=' + Date.now(), { cache: 'no-store' });
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const state = await response.json();
     engineNote = '';

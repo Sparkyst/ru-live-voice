@@ -49,7 +49,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       extra += '&watch=' + message.watch + (message.focus ? '&focus=1' : '');
     }
     if (message.alive) extra += '&alive=1';
-    fetch(STATE_URL + '?t=' + Date.now() + extra, { cache: 'no-store', headers: { 'X-RULV': '1' } })
+    if (message.vod) extra += '&vod=1';
+    if (message.paused) extra += '&paused=1';
+    if (typeof message.t === 'number' && Number.isFinite(message.t)) {
+      extra += '&t=' + Math.max(0, message.t).toFixed(3);
+    }
+    // `_ts` is only a cache buster; `t` is the VOD media playhead.
+    fetch(STATE_URL + '?_ts=' + Date.now() + extra, { cache: 'no-store', headers: { 'X-RULV': '1' } })
       .then((response) => {
         if (!response.ok) throw new Error('HTTP ' + response.status);
         return response.json();

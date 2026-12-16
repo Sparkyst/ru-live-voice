@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>RU Live Voice — русский перевод и голос для YouTube в Chrome и Яндекс Браузере</title>
-  <meta name="description" content="RU Live Voice — бесплатное расширение для Chrome и Яндекс Браузера: живой русский перевод и нейроголос поверх YouTube-эфира. Установщик для Windows.">
+    <meta name="description" content="RU Live Voice — бесплатное расширение для Chrome и Яндекс Браузера: русский голос и субтитры для YouTube-эфиров и обычных видео. Установщик для Windows.">
   <link rel="icon" href="icon128.png">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -28,9 +28,9 @@
   <main>
     <section class="hero">
       <div class="hero-copy">
-        <div class="eyebrow"><span class="pulse"></span> Beta 0.4.0 · Windows и Mac · Chrome + Яндекс Браузер</div>
+        <div class="eyebrow"><span class="pulse"></span> Beta 0.4.1 · Windows и Mac · Chrome + Яндекс Браузер</div>
         <h1>YouTube-эфир<br><span class="grad">по-русски.</span><br>Голосом и субтитрами.</h1>
-        <p class="lead">Расширение для Chrome и Яндекс Браузера, которое слушает англоязычную речь и озвучивает её живым нейроголосом с русскими интонациями. Локальный движок, без облачного аккаунта и подписки.</p>
+        <p class="lead">Расширение для Chrome и Яндекс Браузера, которое озвучивает англоязычные прямые эфиры и обычные видео живым нейроголосом с русскими интонациями. Локальный движок, без облачного аккаунта и подписки.</p>
         <div class="actions">
           <a class="button button-primary" href="#install">
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M11 4h2v8.2l3.1-3.1 1.4 1.4L12 16l-5.5-5.5 1.4-1.4L11 12.2V4Zm-6 14h14v2H5v-2Z"/></svg>
@@ -79,7 +79,7 @@
       <article class="feature">
         <div class="feature-icon">⌂</div>
         <h3>Локальный движок</h3>
-        <p>Распознавание речи и синтез голоса идут на вашем ПК. Звук эфира не загружается на сервер. Только текст перевода отправляется в публичный переводчик.</p>
+        <p>Распознавание речи и синтез голоса идут на вашем ПК. Звук видео не загружается на сервер. Только текст перевода отправляется в публичный переводчик.</p>
       </article>
     </section>
 
@@ -90,12 +90,12 @@
         <p>Расширение — только пульт и плеер. Сам перевод делает локальный движок из четырёх шагов.</p>
       </div>
       <div class="pipeline">
-        <div class="pipe-step"><span class="num">01</span><div><strong>Захват звука эфира</strong><p><code>yt-dlp</code> получает аудиопоток YouTube в высоком качестве, <code>ffmpeg</code> превращает его в PCM 16 кГц.</p></div><span class="tag local">локально</span></div>
+        <div class="pipe-step"><span class="num">01</span><div><strong>Захват звука видео</strong><p><code>yt-dlp</code> получает аудиопоток YouTube в высоком качестве, <code>ffmpeg</code> превращает его в PCM 16 кГц.</p></div><span class="tag local">локально</span></div>
         <div class="pipe-step"><span class="num">02</span><div><strong>Распознавание английской речи</strong><p>Нейросеть <strong>SenseVoice</strong> (sherpa-onnx, int8) переводит звук в текст небольшими фразами по 1–5 секунд.</p></div><span class="tag local">локально</span></div>
         <div class="pipe-step"><span class="num">03</span><div><strong>Перевод текста на русский</strong><p>Текст уходит в публичный веб-эндпоинт перевода Google <code>clients5.google.com</code>; резервный сервис — MyMemory.</p></div><span class="tag cloud">интернет</span></div>
         <div class="pipe-step"><span class="num">04</span><div><strong>Нейроголос и субтитры</strong><p><strong>Silero v5.6</strong> (ONNX, 48 кГц) синтезирует речь за доли секунды. Расширение проигрывает WAV и рисует текст поверх видео.</p></div><span class="tag local">локально</span></div>
       </div>
-      <p class="note">Итог: голос звучит примерно через 10–15 секунд после английской фразы. Это не идеальный синхронный дубляж, а живой перевод-субтитры с озвучкой. Имена и термины иногда распознаются с ошибками.</p>
+      <p class="note">В прямом эфире голос звучит примерно через 10–15 секунд после английской фразы. В обычном видео движок переводит заранее и запускает фразу по таймлайну; пауза, продолжение и перемотка учитываются. Имена и термины иногда распознаются с ошибками.</p>
     </section>
 
     <section class="section alt">
@@ -137,13 +137,13 @@
         <li><div class="step-num">1</div><div><h3>Выполните одну строку в PowerShell</h3><p>Win+R → <code>powershell</code> → Enter, вставьте и нажмите Enter:<br><code>irm https://raw.githubusercontent.com/Sparkyst/ru-live-voice/main/installer/install_web.ps1 | iex</code><br>Скрипт скачает установочный ZIP с GitHub, проверит контрольную сумму и запустит установку. EXE скачивать не нужно. Запасной вариант — <a href="https://github.com/Sparkyst/ru-live-voice/releases/latest/download/RULiveVoice-Setup.exe" rel="noopener">RULiveVoice-Setup.exe</a>: он не подписан, и браузер или Защитник Windows могут ложно принять его за вирус.</p></div></li>
         <li><div class="step-num">2</div><div><h3>Дождитесь загрузки движка и моделей</h3><p>Установщик скачает около 600 МБ (Python-зависимости и модели) и создаст папку <code>%LOCALAPPDATA%\RULiveVoice</code>. Время зависит от скорости интернета — обычно 5–15 минут.</p></div></li>
         <li><div class="step-num">3</div><div><h3>Включите расширение в браузере</h3><p>Установщик сам откроет страницы расширений Chrome и/или Яндекс Браузера. Включите «Режим разработчика», нажмите «Загрузить распакованное расширение», вставьте путь из буфера обмена (Ctrl+V) и выберите папку <code>extension</code>.</p></div></li>
-        <li><div class="step-num">4</div><div><h3>Откройте прямой эфир</h3><p>Переводчик запустится сам (первый запуск — до минуты), голос и субтитры начнутся через 10–15 секунд. Через 5 минут после окончания просмотра он выключится сам. Ярлык «RU Live Voice - запустить переводчик» на рабочем столе — запасной вариант.</p></div></li>
+        <li><div class="step-num">4</div><div><h3>Откройте прямой эфир или обычное видео</h3><p>Переводчик запустится сам (первый запуск — до минуты). В эфире голос и субтитры начнутся через 10–15 секунд; в обычном видео голос идёт по таймлайну. Через 5 минут после окончания просмотра он выключится сам. Ярлык «RU Live Voice - запустить переводчик» на рабочем столе — запасной вариант.</p></div></li>
       </ol>
       <div class="callout">
-        <strong>Любой эфир.</strong> Переводится прямой эфир из активной вкладки YouTube — ничего настраивать не нужно. Записи и обычные видео не переводятся. <strong>Голос</strong> меняется в окне расширения: женские Baya, Xenia, Kseniya или мужские Aidar, Eugene.
+        <strong>Любой эфир и обычные видео.</strong> Переводится видео из активной вкладки YouTube — обычные видео можно выключить переключателем «Переводить обычные видео». <strong>Голос</strong> меняется в окне расширения: женские Baya, Xenia, Kseniya или мужские Aidar, Eugene.
       </div>
       <div class="callout">
-        <strong>Mac (Apple Silicon, macOS 14+).</strong> Откройте «Терминал» и выполните: <code>curl -fsSL https://raw.githubusercontent.com/Sparkyst/ru-live-voice/main/installer/install_mac.sh | bash</code>. Дальше так же: «Режим разработчика» → «Загрузить распакованное расширение» → Cmd+Shift+G → <code>~/RULiveVoice/extension</code>, затем откройте прямой эфир — переводчик запустится сам. Mac на Intel не поддерживается. Версия для Mac пока не проверена на реальном компьютере.
+        <strong>Mac (Apple Silicon, macOS 14+).</strong> Откройте «Терминал» и выполните: <code>curl -fsSL https://raw.githubusercontent.com/Sparkyst/ru-live-voice/main/installer/install_mac.sh | bash</code>. Дальше так же: «Режим разработчика» → «Загрузить распакованное расширение» → Cmd+Shift+G → <code>~/RULiveVoice/extension</code>, затем откройте YouTube-видео — переводчик запустится сам. Mac на Intel не поддерживается. Версия для Mac пока не проверена на реальном компьютере.
       </div>
     </section>
 
@@ -153,7 +153,7 @@
         <h2>Ограничения beta-версии</h2>
       </div>
       <ul class="limit-list">
-        <li>Windows 10/11 x64 или Mac на Apple Silicon (macOS 14+), только прямые эфиры YouTube. Обычные видео и трансляции других платформ пока не поддержаны.</li>
+        <li>Windows 10/11 x64 или Mac на Apple Silicon (macOS 14+), только YouTube: прямые эфиры и обычные видео. Трансляции других платформ пока не поддержаны.</li>
         <li>Задержка 10–15 секунд и возможные ошибки машинного распознавания/перевода. Перевод фразы может быть неточным.</li>
         <li>Перевод текста зависит от публичного эндпоинта Google. При его недоступности используется MyMemory; качество и лимиты не гарантируются.</li>
         <li>Это не официальное дополнение магазинов Chrome/Яндекс. Для установки нужен режим разработчика. Покупать аккаунты или платить за подписку не нужно.</li>
@@ -164,7 +164,7 @@
 
   <footer>
     <div class="brand small"><img src="icon128.png" width="28" height="28" alt=""><span>RU Live Voice</span></div>
-    <p>Локальный перевод и нейроголос для YouTube-эфиров. <a href="https://github.com/Sparkyst/ru-live-voice" rel="noopener">Исходники на GitHub</a> · <a href="https://github.com/Sparkyst/ru-live-voice/releases" rel="noopener">Релизы</a></p>
+    <p>Локальный перевод и нейроголос для YouTube-эфиров и видео. <a href="https://github.com/Sparkyst/ru-live-voice" rel="noopener">Исходники на GitHub</a> · <a href="https://github.com/Sparkyst/ru-live-voice/releases" rel="noopener">Релизы</a></p>
   </footer>
 </body>
 </html>

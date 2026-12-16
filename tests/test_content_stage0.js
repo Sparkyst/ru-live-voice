@@ -1,5 +1,5 @@
 'use strict';
-// Stage 0 content-script tests in a fake DOM/chrome. Run:
+// Stage 0 settings + Stage 1 VOD content-script tests in a fake DOM/chrome. Run:
 //   node tests/test_content_stage0.js
 // No browser/network is used.
 const fs = require('fs');
@@ -63,16 +63,29 @@ class FakeAudio {
     this.volume = 1;
     this.played = false;
     this.paused = false;
+    this.ended = false;
+    this.currentTime = 0;
+    this.playbackRate = 1;
+    this.preservesPitch = false;
+    this.duration = FakeAudio.defaultDuration;
+    this.readyState = Number.isFinite(this.duration) ? 1 : 0;
+    this.listeners = Object.create(null);
     this.onended = null;
     this.onerror = null;
     FakeAudio.instances.push(this);
   }
-  play() { this.played = true; return Promise.resolve(); }
+  addEventListener(type, fn) { (this.listeners[type] || (this.listeners[type] = [])).push(fn); }
+  emit(type) { for (const fn of this.listeners[type] || []) fn({ type, target: this }); }
+  play() { this.played = true; this.paused = false; return Promise.resolve(); }
   pause() { this.paused = true; }
   removeAttribute() {}
-  load() {}
+  load() {
+    this.readyState = Math.max(this.readyState, Number.isFinite(this.duration) ? 1 : 0);
+    if (this.readyState >= 1 && Number.isFinite(this.duration)) this.emit('loadedmetadata');
+  }
 }
 FakeAudio.instances = [];
+FakeAudio.defaultDuration = 4.0;
 
 function makeHarness(initialStored, initialState, options = {}) {
   const timers = [];
@@ -88,7 +101,11 @@ function makeHarness(initialStored, initialState, options = {}) {
   body.isConnected = true;
   const doc = new Elem('html');
   doc.appendChild(body);
-  const video = { paused: false, muted: options.videoMuted === true, volume: 1 };
+  const video = {
+    paused: false, muted: options.videoMuted === true, volume: 1, currentTime: 0,
+    ended: false, listeners: Object.create(null),
+    addEventListener(type, fn) { (this.listeners[type] || (this.listeners[type] = [])).push(fn); }
+  };
   const player = {
     classList: { contains: (name) => options.live === true && name === 'ytp-live' },
     querySelector: () => null
@@ -104,6 +121,17 @@ function makeHarness(initialStored, initialState, options = {}) {
   };
   const synth = { getVoices: () => [], speak() {}, cancel() {}, pause() {}, resume() {} };
   function setTimeoutStub(fn, ms) { timers.push({ fn, ms }); return timers.length; }
+  const intervals = [];
+  let nextIntervalId = 1;
+  function setIntervalStub(fn, ms) {
+    const entry = { id: nextIntervalId++, fn, ms, active: true };
+    intervals.push(entry);
+    return entry.id;
+  }
+  function clearIntervalStub(id) {
+    const entry = intervals.find((item) => item.id === id);
+    if (entry) entry.active = false;
+  }
   const chrome = {
     runtime: {
       id: 'test-extension',
@@ -134,7 +162,7 @@ function makeHarness(initialStored, initialState, options = {}) {
   const sandbox = {
     console, document, chrome, location: { href: 'https://www.youtube.com/watch?v=38f14vHSCFo' },
     URL, URLSearchParams, Blob, atob, btoa, Promise, setTimeout: setTimeoutStub, clearTimeout() {},
-    setInterval() { return 0; }, clearInterval() {}, Audio: FakeAudio,
+    setInterval: setIntervalStub, clearInterval: clearIntervalStub, Audio: FakeAudio,
     speechSynthesis: synth, SpeechSynthesisUtterance: class {},
     addEventListener() {}
   };
@@ -161,10 +189,13 @@ function makeHarness(initialStored, initialState, options = {}) {
     if (ok === false) request.callback({ ok: false, error: 'fake error' });
     else request.callback({ ok: true, audio: Buffer.from('fake wav bytes').toString('base64') });
   }
-  function state(seq, segments) {
-    return { seq, videoId: '38f14vHSCFo', segments: segments || [], level: 'ok', status: 'ok' };
+  function state(seq, segments, mode = 'live') {
+    return { seq, videoId: '38f14vHSCFo', segments: segments || [], level: 'ok', status: 'ok', mode };
   }
-  return { chrome, document, video, sandbox, timers, stateQueue, synthRequests, getStateMessages, changeStorage, respondSynth, nextPoll, state, stored };
+  function emitVideo(type) {
+    for (const fn of video.listeners[type] || []) fn({ type, target: video });
+  }
+  return { chrome, document, video, sandbox, timers, intervals, stateQueue, synthRequests, getStateMessages, changeStorage, respondSynth, nextPoll, emitVideo, state, stored };
 }
 
 async function testVolumeZeroAndImmediateChange() {
@@ -294,13 +325,170 @@ async function testRateClampAndFallback() {
   assert.strictEqual(h.synthRequests[0].message.body.rate, 1.5, 'invalid high rate clamps to 1.5');
 }
 
+async function testVodPreloadsPlaybackPauseAndSeek() {
+  FakeAudio.defaultDuration = 4.0;
+  const initial = { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok', mode: 'vod' };
+  const h = makeHarness(
+    { volume: 1, rate: 1.05, emotion: 2, translateVod: true },
+    initial,
+    { videoMuted: false }
+  );
+  await flush();
+  assert.strictEqual(h.intervals.filter((item) => item.active && item.ms === 100).length, 1, 'VOD 100ms timer');
+  assert.strictEqual(h.getStateMessages[0].vod, true);
+  assert.strictEqual(h.getStateMessages[0].live, true, 'VOD autostart flag when toggle is on');
+  assert.strictEqual(h.getStateMessages[0].watch, '38f14vHSCFo');
+  assert.strictEqual(h.getStateMessages[0].t, 0);
+  assert.strictEqual(h.video.muted, false, 'VOD must not full-mute the original');
+
+  const segments = [
+    { id: 10, start: 0, end: 2, en: 'First.', ru: 'Первая фраза.' },
+    { id: 11, start: 2, end: 4, en: 'Second.', ru: 'Вторая фраза.' },
+    { id: 12, start: 4, end: 6, en: 'Third.', ru: 'Третья фраза.' },
+    { id: 13, start: 30, end: 32, en: 'Later.', ru: 'Позже.' }
+  ];
+  await h.nextPoll(h.state(2, segments, 'vod'));
+  assert.strictEqual(h.synthRequests.length, 2, 'preload only first two segments (concurrency 2)');
+  assert.strictEqual(h.synthRequests[0].message.body.text, 'Первая фраза.');
+  assert.strictEqual(h.synthRequests[1].message.body.text, 'Вторая фраза.');
+  assert.strictEqual(h.synthRequests[0].message.body.rate, 1.05, 'VOD TTS uses selected rate, no live boost');
+  const tick = h.intervals.find((item) => item.active && item.ms === 100).fn;
+  tick();
+  await flush();
+  assert.strictEqual(h.synthRequests.length, 2, 'never more than two TTS requests in flight');
+  assert.strictEqual(findById(h.document.body, 'rulv-ru').textContent, 'Первая фраза.', 'captions independent of TTS readiness');
+  assert.strictEqual(findById(h.document.body, 'rulv-caption').classList.contains('rulv-hidden'), false);
+
+  h.respondSynth(0);
+  await flush();
+  assert.strictEqual(FakeAudio.instances.length, 1, 'first TTS starts immediately at its media time');
+  const first = FakeAudio.instances[0];
+  assert.strictEqual(first.played, true);
+  assert.strictEqual(first.preservesPitch, true);
+  assert.strictEqual(first.playbackRate, 1.35, 'duration 4s / slot 2s clamps to 1.35');
+  assert.strictEqual(h.video.volume, 0.15, 'original is ducked to 15% during a VOD phrase');
+  assert.strictEqual(h.video.muted, false);
+  assert.strictEqual(h.synthRequests.length, 3, 'the next window segment is prefetched after a slot frees');
+
+  h.video.currentTime = 2;
+  first.onended();
+  await flush();
+  assert.strictEqual(FakeAudio.instances.length, 1, 'second phrase waits for its TTS');
+  assert.strictEqual(Math.round(h.video.volume * 100) / 100, 1, 'original volume restored while no Russian voice plays');
+  h.respondSynth(1);
+  await flush();
+  assert.strictEqual(FakeAudio.instances.length, 2);
+  const second = FakeAudio.instances[1];
+  assert.strictEqual(second.playbackRate, 1.35);
+  assert.strictEqual(h.video.volume, 0.15);
+
+  h.respondSynth(2);
+  await flush();
+  assert.strictEqual(h.synthRequests.length, 3, 'ready prefetched segment makes no extra request');
+
+  h.video.paused = true;
+  h.emitVideo('pause');
+  await flush();
+  assert.strictEqual(second.paused, true, 'video pause pauses Russian voice immediately');
+  h.video.paused = false;
+  h.emitVideo('play');
+  await flush();
+  assert.strictEqual(second.paused, false, 'video play resumes the same voice phrase');
+  assert.strictEqual(second.played, true);
+
+  h.video.currentTime = 30;
+  h.emitVideo('seeked');
+  await flush();
+  assert.strictEqual(second.paused, true, 'seek stops the old audio');
+  assert.strictEqual(h.video.volume, 1, 'seek restores original volume to the user level');
+  assert.strictEqual(findById(h.document.body, 'rulv-caption').classList.contains('rulv-hidden'), true);
+
+  const afterSeek = [
+    { id: 20, start: 29, end: 31, en: 'New.', ru: 'Новая фраза.' },
+    { id: 21, start: 31, end: 33, en: 'Next.', ru: 'Следующая.' }
+  ];
+  await h.nextPoll(h.state(5, afterSeek, 'vod'));
+  assert.strictEqual(h.synthRequests.length, 5, 'seek clears cache and prefetches the new window');
+  assert.strictEqual(h.synthRequests[3].message.body.text, 'Новая фраза.');
+  assert.strictEqual(h.synthRequests[4].message.body.text, 'Следующая.');
+  assert.strictEqual(findById(h.document.body, 'rulv-ru').textContent, 'Новая фраза.');
+  assert.strictEqual(findById(h.document.body, 'rulv-caption').classList.contains('rulv-hidden'), false);
+  h.respondSynth(3);
+  await flush();
+  const third = FakeAudio.instances[FakeAudio.instances.length - 1];
+  assert.strictEqual(third.playbackRate, 1.35, 'new phrase after seek plays with its own fit');
+  assert.strictEqual(h.video.volume, 0.15);
+}
+
+async function testVodLateTtsIsSkipped() {
+  FakeAudio.defaultDuration = 4.0;
+  const initial = { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok', mode: 'vod' };
+  const h = makeHarness({ volume: 1, translateVod: true }, initial);
+  await flush();
+  await h.nextPoll(h.state(2, [{ id: 4, start: 0, end: 1, en: 'Late.', ru: 'Опоздала.' }], 'vod'));
+  assert.strictEqual(h.synthRequests.length, 1);
+  h.video.currentTime = 2;
+  const tick = h.intervals.find((item) => item.active && item.ms === 100).fn;
+  tick();
+  await flush();
+  h.respondSynth(0);
+  await flush();
+  assert(FakeAudio.instances.length <= 1);
+  assert.strictEqual(FakeAudio.instances.every((audio) => !audio.played), true,
+    'TTS ready after end+1 must be skipped, not played');
+}
+
+async function testVodVolumeZeroKeepsCaptionsAndSkipsTts() {
+  const initial = { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok', mode: 'vod' };
+  const h = makeHarness({ volume: 0, translateVod: true }, initial);
+  await flush();
+  await h.nextPoll(h.state(2, [{ id: 6, start: 0, end: 2, en: 'Caption.', ru: 'Только субтитр.' }], 'vod'));
+  assert.strictEqual(h.synthRequests.length, 0, 'volume 0: no VOD TTS request');
+  assert.strictEqual(findById(h.document.body, 'rulv-ru').textContent, 'Только субтитр.');
+  assert.strictEqual(findById(h.document.body, 'rulv-caption').classList.contains('rulv-hidden'), false);
+  h.changeStorage({ volume: { oldValue: 0, newValue: 0.5 } });
+  await flush();
+  assert.strictEqual(h.synthRequests.length, 1, 'volume above 0 starts TTS preloading');
+  h.respondSynth(0);
+  await flush();
+  assert.strictEqual(FakeAudio.instances[0].volume, 0.5);
+  assert.strictEqual(h.video.volume, 0.15);
+}
+
+async function testVodToggleAndPurePlaybackRate() {
+  const initial = { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok', mode: 'vod' };
+  const h = makeHarness({ volume: 1, translateVod: false }, initial);
+  await flush();
+  const m = h.getStateMessages[0];
+  assert.strictEqual(m.vod, true);
+  assert.strictEqual(m.live, false, 'translateVod=false disables VOD autostart');
+  assert.strictEqual(m.watch, '');
+  assert.strictEqual(m.alive, false);
+  assert.strictEqual(m.t, null);
+  await h.nextPoll(h.state(2, [{ id: 9, start: 0, end: 2, en: 'No.', ru: 'Не переводить.' }], 'vod'));
+  assert.strictEqual(h.synthRequests.length, 0);
+  assert.strictEqual(findById(h.document.body, 'rulv-caption').classList.contains('rulv-hidden'), true);
+
+  const rate = h.sandbox.rulvVodPlaybackRate;
+  assert.strictEqual(typeof rate, 'function');
+  assert.strictEqual(rate(4, 2), 1.35);
+  assert.strictEqual(rate(1, 5), 1);
+  assert.strictEqual(rate(3, 2), 1.35);
+  assert.strictEqual(rate(2.5, 2.5), 1);
+  assert.strictEqual(rate(0, 2), 1);
+}
+
 (async () => {
   await testVolumeZeroAndImmediateChange();
   await testVolumeZeroDoesNotMuteOriginalAndRestoresImmediately();
   await testNoBacklogBoostForNonLive();
   await testLiveBacklogBoost();
   await testRateClampAndFallback();
-  console.log('OK: content.js stage 0 tests passed');
+  await testVodPreloadsPlaybackPauseAndSeek();
+  await testVodLateTtsIsSkipped();
+  await testVodVolumeZeroKeepsCaptionsAndSkipsTts();
+  await testVodToggleAndPurePlaybackRate();
+  console.log('OK: content.js settings + VOD tests passed');
 })().catch((error) => {
   console.error(error && error.stack || error);
   process.exitCode = 1;

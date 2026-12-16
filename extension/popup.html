@@ -34,12 +34,19 @@
         </span>
         <input id="muteOriginal" type="checkbox" class="switch">
       </label>
-      <label class="switch-row no-border">
+      <label class="switch-row">
         <span>
           <strong>Субтитры поверх видео</strong>
           <small>Русский перевод и английская фраза</small>
         </span>
         <input id="showSubtitles" type="checkbox" class="switch">
+      </label>
+      <label class="switch-row no-border">
+        <span>
+          <strong>Переводить обычные видео</strong>
+          <small>Голос и субтитры для записей YouTube, не только эфиров</small>
+        </span>
+        <input id="translateVod" type="checkbox" class="switch">
       </label>
     </section>
 
@@ -68,7 +75,7 @@
       <div id="nowEn"></div>
     </section>
 
-    <p class="footnote">Нейроголос Silero v5.6, 48 кГц: вопросы, восклицания, нажим на слова. Переводчик запускается сам, когда вы открываете прямой эфир YouTube, и выключается через 5 минут без эфира. Задержка перевода обычно 10–15 секунд.</p>
+    <p class="footnote">Нейроголос Silero v5.6, 48 кГц: вопросы, восклицания, нажим на слова. Переводчик запускается сам, когда вы открываете видео YouTube, и выключается через 5 минут без просмотра. В эфире задержка обычно 10–15 секунд, обычные видео — по таймлайну.</p>
   </main>
   <script src="popup.js"></script>
 </body>

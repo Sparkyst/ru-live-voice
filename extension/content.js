@@ -14,6 +14,14 @@ function rulvLiveCatchupRate(baseRate, backlog, live, maxRate) {
   return Math.min(maxRate, baseRate * factor);
 }
 
+function rulvVodPlaybackRate(ttsDuration, slot) {
+  const duration = Number(ttsDuration);
+  const slotSeconds = Number(slot);
+  if (!Number.isFinite(duration) || !Number.isFinite(slotSeconds)
+      || duration <= 0 || slotSeconds <= 0) return 1;
+  return Math.min(1.35, Math.max(1, duration / slotSeconds));
+}
+
 (() => {
   'use strict';
 
@@ -23,6 +31,8 @@ function rulvLiveCatchupRate(baseRate, backlog, live, maxRate) {
   const POLL_MS = 650;
   const MIN_RATE = 0.8;
   const MAX_RATE = 1.5;
+  const VOD_PRELOAD_SEC = 20;
+  const VOD_TICK_MS = 100;
   const DEFAULTS = Object.freeze({
     voiceEnabled: true,
     muteOriginal: true,
@@ -30,7 +40,8 @@ function rulvLiveCatchupRate(baseRate, backlog, live, maxRate) {
     rate: 1.05,
     volume: 1.0,
     voice: 'baya',
-    emotion: 2
+    emotion: 2,
+    translateVod: true
   });
 
   let settings = { ...DEFAULTS };
@@ -50,7 +61,21 @@ function rulvLiveCatchupRate(baseRate, backlog, live, maxRate) {
   let mutedByUs = false;
   let originalMuted = null;
   let bridgeVideoId = null;
+  let bridgeMode = '';
   let notice = '';
+  let pageMode = ''; // 'live' | 'vod'
+  let vodVideoId = null;
+  let vodSegments = [];
+  let vodRecords = new Map();
+  let vodPlayed = new Set();
+  let vodActive = null;
+  let vodInFlight = 0;
+  let vodTimer = 0;
+  let vodLastSeq = null;
+  let vodHookedVideo = null;
+  let vodDuckVideo = null;
+  let vodDuckBase = null;
+  let vodDuckApplied = null;
 
   // ---------- page recognition -------------------------------------------
 
@@ -116,6 +141,10 @@ function rulvLiveCatchupRate(baseRate, backlog, live, maxRate) {
   }
 
   function renderOverlay() {
+    if (!settings.translateVod && !isLivePage()) {
+      if (overlay) overlay.classList.add('rulv-hidden');
+      return;
+    }
     if (notice && settings.showSubtitles && currentVideoId() && (isLivePage() || isTargetPage())) {
       if (!ensureOverlay()) return;
       ruEl.textContent = notice;
@@ -216,7 +245,7 @@ function rulvLiveCatchupRate(baseRate, backlog, live, maxRate) {
   }
 
   function speakNext() {
-    if (speaking || !settings.voiceEnabled || currentVolume() <= 0 || !isTargetPage() || isVideoPaused()) return;
+    if (speaking || pageMode === 'vod' || !settings.voiceEnabled || currentVolume() <= 0 || !isTargetPage() || isVideoPaused()) return;
     const next = speechQueue.shift();
     if (!next || !next.ru) return;
 
@@ -294,11 +323,414 @@ function rulvLiveCatchupRate(baseRate, backlog, live, maxRate) {
     }
   }
 
+  // ---------- VOD (normal YouTube videos) -------------------------------
+
+  function releaseVodRecord(rec) {
+    if (!rec) return;
+    if (rec.url) {
+      try { URL.revokeObjectURL(rec.url); } catch (_) {}
+    }
+    rec.url = null;
+    rec.audio = null;
+  }
+
+  function clearVodRecords(keepActive) {
+    for (const [id, rec] of Array.from(vodRecords.entries())) {
+      if (keepActive && vodActive && id === vodActive.id) continue;
+      releaseVodRecord(rec);
+      vodRecords.delete(id);
+    }
+  }
+
+  function stopVodActive(removeRecord) {
+    const active = vodActive;
+    if (active) {
+      vodActive = null;
+      try {
+        active.audio.onended = null;
+        active.audio.onerror = null;
+        active.audio.pause();
+      } catch (_) {}
+      if (removeRecord) {
+        const rec = vodRecords.get(active.id);
+        if (rec) {
+          releaseVodRecord(rec);
+          vodRecords.delete(active.id);
+        }
+      }
+    }
+    restoreVodDucking();
+  }
+
+  function restoreVodDucking() {
+    const video = vodDuckVideo;
+    if (video) {
+      try {
+        // If the value is no longer ours, the user changed it manually —
+        // do not overwrite their setting.
+        if (vodDuckApplied !== null && Math.abs(video.volume - vodDuckApplied) <= 0.01) {
+          video.volume = vodDuckBase;
+        }
+      } catch (_) {}
+    }
+    vodDuckVideo = null;
+    vodDuckBase = null;
+    vodDuckApplied = null;
+  }
+
+  function refreshVodDucking() {
+    const shouldDuck = pageMode === 'vod' && !!vodActive && settings.voiceEnabled
+      && settings.muteOriginal && currentVolume() > 0;
+    if (!shouldDuck) {
+      restoreVodDucking();
+      return;
+    }
+    const video = getVideo();
+    if (!video) return;
+    if (vodDuckVideo && vodDuckVideo !== video) restoreVodDucking();
+    if (vodDuckApplied === null || !vodDuckVideo) {
+      vodDuckVideo = video;
+      vodDuckBase = Math.min(1, Math.max(0, Number(video.volume)));
+    } else if (Math.abs(video.volume - vodDuckApplied) > 0.01) {
+      // The user moved the player volume while a phrase was ducked.
+      vodDuckBase = Math.min(1, Math.max(0, Number(video.volume)));
+    }
+    if (!Number.isFinite(vodDuckBase)) vodDuckBase = 1;
+    const target = vodDuckBase * 0.15;
+    try { video.volume = target; } catch (_) {}
+    vodDuckApplied = target;
+  }
+
+  function hookVideo(video) {
+    if (!video || video === vodHookedVideo) return;
+    vodHookedVideo = video;
+    video.addEventListener('seeked', onVideoSeeked);
+    video.addEventListener('pause', onVideoPause);
+    video.addEventListener('play', onVideoPlay);
+  }
+
+  function onVideoSeeked() {
+    if (pageMode !== 'vod') return;
+    stopVodActive(true);
+    clearVodRecords(false);
+    vodPlayed.clear();
+    vodSegments = [];
+    latest = null;
+    if (overlay) overlay.classList.add('rulv-hidden');
+    vodTick();
+  }
+
+  function onVideoPause() {
+    if (pageMode !== 'vod' || !vodActive) return;
+    try { vodActive.audio.pause(); } catch (_) {}
+  }
+
+  function onVideoPlay() {
+    if (pageMode !== 'vod' || !vodActive || !settings.voiceEnabled) return;
+    playVodAudio(vodActive.audio);
+  }
+
+  function playVodAudio(audio) {
+    try {
+      const played = audio.play();
+      if (played && typeof played.catch === 'function') {
+        played.catch((error) => {
+          if (pageMode === 'vod' && vodActive && vodActive.audio === audio) {
+            console.warn('[RU Live Voice] VOD audio.play rejected:', error && error.name);
+          }
+        });
+      }
+    } catch (_) {}
+  }
+
+  function resetVodPlayback(hide) {
+    stopVodActive(true);
+    clearVodRecords(false);
+    vodSegments = [];
+    vodPlayed.clear();
+    latest = null;
+    if (hide !== false && overlay) overlay.classList.add('rulv-hidden');
+  }
+
+  function suspendVod() {
+    resetVodPlayback(true);
+    vodLastSeq = null;
+  }
+
+  function invalidateVodPreloads() {
+    clearVodRecords(true);
+  }
+
+  function leaveVodMode() {
+    if (vodTimer) {
+      clearInterval(vodTimer);
+      vodTimer = 0;
+    }
+    resetVodPlayback(true);
+    vodLastSeq = null;
+    vodVideoId = null;
+    pageMode = '';
+  }
+
+  function releaseLiveOriginalMute() {
+    if (!mutedByUs) return;
+    const video = getVideo();
+    if (originalMuted === false && video) video.muted = false;
+    mutedByUs = false;
+    originalMuted = null;
+  }
+
+  function enterVodMode(id) {
+    if (pageMode === 'live') {
+      speechQueue = [];
+      stopSpeech();
+      latest = null;
+      wasTarget = false;
+      pauseHandled = false;
+    }
+    releaseLiveOriginalMute();
+    pageMode = 'vod';
+    vodVideoId = id;
+    vodLastSeq = null;
+    resetVodPlayback(true);
+    if (!vodTimer) vodTimer = setInterval(vodTick, VOD_TICK_MS);
+    hookVideo(getVideo());
+  }
+
+  function vodFindDue(t) {
+    for (const seg of vodSegments) {
+      if (typeof seg.start !== 'number' || typeof seg.end !== 'number') continue;
+      if (vodPlayed.has(seg.id)) continue;
+      if (t < seg.start) break;
+      if (t >= seg.end) {
+        vodPlayed.add(seg.id);
+        continue;
+      }
+      const rec = vodRecords.get(seg.id);
+      if (rec && rec.state === 'ready') return { seg, rec };
+      if (rec && rec.state === 'error') {
+        vodPlayed.add(seg.id);
+        continue;
+      }
+      return null;
+    }
+    return null;
+  }
+
+  function nextVodSegment(seg) {
+    let next = null;
+    for (const candidate of vodSegments) {
+      if (candidate.id === seg.id || typeof candidate.start !== 'number') continue;
+      if (candidate.start > seg.start + 0.01 && (!next || candidate.start < next.start)) {
+        next = candidate;
+      }
+    }
+    return next;
+  }
+
+  function finishVodActive(id) {
+    if (!vodActive || vodActive.id !== id) return;
+    const active = vodActive;
+    vodActive = null;
+    try {
+      active.audio.onended = null;
+      active.audio.onerror = null;
+      active.audio.pause();
+    } catch (_) {}
+    const rec = vodRecords.get(id);
+    if (rec) {
+      releaseVodRecord(rec);
+      vodRecords.delete(id);
+    }
+    restoreVodDucking();
+    vodTick();
+  }
+
+  function vodStartPlayback(seg, rec) {
+    const audio = rec.audio;
+    if (!audio) return;
+    const next = nextVodSegment(seg);
+    let slot = next ? next.start - seg.start : (Number(seg.end) - Number(seg.start) + 0.4);
+    if (!(slot > 0)) slot = Math.max(0.1, Number(seg.end) - Number(seg.start) + 0.4);
+    const duration = Number(rec.duration) || Number(audio.duration) || 0;
+    audio.playbackRate = rulvVodPlaybackRate(duration, slot);
+    audio.preservesPitch = true;
+    if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
+    audio.volume = currentVolume();
+    try { audio.currentTime = 0; } catch (_) {}
+    vodActive = { id: seg.id, audio, record: rec };
+    vodPlayed.add(seg.id);
+    audio.onended = () => {
+      if (!vodActive || vodActive.id !== seg.id) return;
+      finishVodActive(seg.id);
+    };
+    audio.onerror = () => {
+      if (!vodActive || vodActive.id !== seg.id) return;
+      console.warn('[RU Live Voice] VOD TTS playback error');
+      finishVodActive(seg.id);
+    };
+    refreshVodDucking();
+    playVodAudio(audio);
+  }
+
+  function vodRequestTTS(seg) {
+    if (vodRecords.has(seg.id) || vodInFlight >= 2) return false;
+    const rec = { id: seg.id, state: 'loading', url: null, audio: null, duration: 0 };
+    vodRecords.set(seg.id, rec);
+    vodInFlight += 1;
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      vodInFlight = Math.max(0, vodInFlight - 1);
+    };
+    try {
+      chrome.runtime.sendMessage({
+        type: 'synthesize',
+        body: {
+          text: seg.ru,
+          voice: settings.voice || DEFAULTS.voice,
+          rate: Number(currentRate().toFixed(2)),
+          emotion: Number(settings.emotion) || 0
+        }
+      }, (response) => {
+        settle();
+        if (vodRecords.get(seg.id) !== rec) return;
+        const lastError = chrome.runtime.lastError;
+        if (lastError || !response || !response.ok || !response.audio) {
+          rec.state = 'error';
+          if (pageMode === 'vod') vodTick();
+          return;
+        }
+        try {
+          const blob = base64ToBlob(response.audio, 'audio/wav');
+          const url = URL.createObjectURL(blob);
+          const audio = new Audio(url);
+          rec.url = url;
+          rec.audio = audio;
+          const ready = () => {
+            if (vodRecords.get(seg.id) !== rec) return;
+            rec.duration = Number(audio.duration) || 0;
+            rec.state = 'ready';
+            vodTick();
+          };
+          audio.addEventListener('loadedmetadata', ready, { once: true });
+          audio.onerror = () => {
+            if (vodRecords.get(seg.id) !== rec) return;
+            rec.state = 'error';
+            vodTick();
+          };
+          audio.load();
+          if (audio.readyState >= 1 && Number.isFinite(audio.duration) && audio.duration > 0) {
+            ready();
+          }
+        } catch (_) {
+          rec.state = 'error';
+          if (pageMode === 'vod') vodTick();
+        }
+      });
+    } catch (_) {
+      settle();
+      rec.state = 'error';
+    }
+    return true;
+  }
+
+  function vodPrefetch(video) {
+    if (vodInFlight >= 2) return;
+    const t = Number(video.currentTime) || 0;
+    for (const seg of vodSegments) {
+      if (typeof seg.start !== 'number' || typeof seg.end !== 'number') continue;
+      if (seg.start > t + VOD_PRELOAD_SEC) break;
+      if (seg.end < t) continue;
+      if (vodPlayed.has(seg.id) || (vodActive && vodActive.id === seg.id)) continue;
+      if (vodRecords.has(seg.id)) continue;
+      if (vodInFlight >= 2) break;
+      vodRequestTTS(seg);
+    }
+  }
+
+  function vodTick() {
+    if (pageMode !== 'vod' || !settings.translateVod) return;
+    const video = getVideo();
+    if (!video) return;
+    hookVideo(video);
+    const id = currentVideoId();
+    if (!id || id !== vodVideoId) {
+      if (vodActive) stopVodActive(true);
+      if (latest) {
+        latest = null;
+        renderOverlay();
+      }
+      return;
+    }
+    const t = Number(video.currentTime) || 0;
+    const playing = !video.paused;
+    if (!settings.voiceEnabled) {
+      if (vodActive) stopVodActive(true);
+    } else if (vodActive) {
+      if (!playing) {
+        if (!vodActive.audio.paused) {
+          try { vodActive.audio.pause(); } catch (_) {}
+        }
+      } else if (vodActive.audio.paused && !vodActive.audio.ended) {
+        playVodAudio(vodActive.audio);
+      }
+    }
+    if (!vodActive && playing && settings.voiceEnabled && currentVolume() > 0) {
+      const due = vodFindDue(t);
+      if (due) vodStartPlayback(due.seg, due.rec);
+    }
+    if (settings.voiceEnabled && currentVolume() > 0) vodPrefetch(video);
+    let caption = null;
+    for (const seg of vodSegments) {
+      if (seg.start <= t && t <= seg.end + 1) caption = seg;
+    }
+    latest = caption;
+    renderOverlay();
+    refreshVodDucking();
+  }
+
+  function onVodState(state) {
+    if (!settings.translateVod) {
+      if (pageMode === 'live') {
+        speechQueue = [];
+        stopSpeech();
+        latest = null;
+        wasTarget = false;
+        pauseHandled = false;
+        releaseLiveOriginalMute();
+        pageMode = '';
+      } else if (pageMode === 'vod') {
+        suspendVod();
+      } else {
+        latest = null;
+        if (overlay) overlay.classList.add('rulv-hidden');
+      }
+      return;
+    }
+    const id = currentVideoId();
+    if (!id || state.videoId !== id) return;
+    if (pageMode !== 'vod' || vodVideoId !== id) enterVodMode(id);
+    if (vodLastSeq !== null && state.seq < vodLastSeq) resetVodPlayback(true);
+    vodLastSeq = state.seq;
+    const incoming = Array.isArray(state.segments) ? state.segments : [];
+    vodSegments = incoming
+      .filter((s) => s && typeof s.start === 'number' && typeof s.end === 'number' && s.ru)
+      .slice()
+      .sort((a, b) => a.start - b.start);
+    if (vodActive && !vodSegments.some((s) => s.id === vodActive.id)) {
+      stopVodActive(true);
+    }
+    vodTick();
+  }
+
   // ---------- original audio ducking ------------------------------------
 
   function applyMute() {
     const video = getVideo();
     if (!video) return;
+    if (pageMode === 'vod') return;
     const wantMuted = isTargetPage() && settings.voiceEnabled && settings.muteOriginal && currentVolume() > 0;
     if (wantMuted) {
       if (!mutedByUs) {
@@ -306,10 +738,8 @@ function rulvLiveCatchupRate(baseRate, backlog, live, maxRate) {
         mutedByUs = true;
       }
       if (!video.muted) video.muted = true;
-    } else if (mutedByUs) {
-      if (originalMuted === false) video.muted = false;
-      mutedByUs = false;
-      originalMuted = null;
+    } else {
+      releaseLiveOriginalMute();
     }
   }
 
@@ -328,23 +758,37 @@ function rulvLiveCatchupRate(baseRate, backlog, live, maxRate) {
   }
 
   // What this tab tells the engine on every poll:
-  //  watch - follow the stream in this tab (visible tab; the focused window wins),
-  //  alive - a live stream is playing here, keep an auto-started engine running,
-  //  live  - a live stream is playing and the engine may be started automatically.
+  //  watch - follow the video in this tab (visible tab; the focused window wins),
+  //  alive - playback is running here, keep an auto-started engine running,
+  //  live  - playback is allowed to start the engine automatically
+  //          (live, or VOD when "Переводить обычные видео" is enabled),
+  //  t     - current VOD media time in seconds.
   function pollInfo() {
-    const info = { watch: '', focus: false, alive: false, live: false };
+    const info = { watch: '', focus: false, alive: false, live: false, t: null, paused: true, vod: false };
     try {
       const id = currentVideoId();
       if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return info;
       const playing = !isVideoPaused();
-      const live = isLivePage();
+      const knownMode = bridgeVideoId === id && (bridgeMode === 'live' || bridgeMode === 'vod');
+      const live = knownMode ? bridgeMode === 'live' : isLivePage();
+      const vod = !live;
+      const auto = live || (vod && settings.translateVod);
       const focus = document.hasFocus();
-      if (document.visibilityState === 'visible' && (focus || playing)) {
-        info.watch = id;
-        info.focus = focus;
+      info.vod = vod;
+      info.paused = !playing;
+      if (auto) {
+        if (document.visibilityState === 'visible' && (focus || playing)) {
+          info.watch = id;
+          info.focus = focus;
+        }
+        info.alive = playing;
+        info.live = playing;
       }
-      info.alive = playing && (live || id === bridgeVideoId);
-      info.live = playing && live;
+      if (vod && settings.translateVod && (info.watch || id === bridgeVideoId)) {
+        const video = getVideo();
+        const currentTime = video ? Number(video.currentTime) : NaN;
+        if (Number.isFinite(currentTime)) info.t = Math.max(0, currentTime);
+      }
     } catch (_) {}
     return info;
   }
@@ -369,7 +813,18 @@ function rulvLiveCatchupRate(baseRate, backlog, live, maxRate) {
 
   function onState(state) {
     if (!state || typeof state.seq !== 'number') return;
-    if (typeof state.videoId === 'string') bridgeVideoId = state.videoId;
+    if (typeof state.videoId === 'string') {
+      if (state.videoId !== bridgeVideoId) bridgeMode = '';
+      bridgeVideoId = state.videoId;
+    }
+    if (state.mode === 'live' || state.mode === 'vod') bridgeMode = state.mode;
+
+    if (state.mode === 'vod') {
+      onVodState(state);
+      return;
+    }
+    if (pageMode === 'vod') leaveVodMode();
+    pageMode = 'live';
 
     if (!isTargetPage()) {
       if (wasTarget) {
@@ -478,7 +933,8 @@ function rulvLiveCatchupRate(baseRate, backlog, live, maxRate) {
       rate: Number.isFinite(rate) ? clamp(rate, MIN_RATE, MAX_RATE) : DEFAULTS.rate,
       volume: Number.isFinite(volume) ? clamp(volume, 0, 1) : DEFAULTS.volume,
       voice: allowedVoices.includes(raw.voice) ? raw.voice : DEFAULTS.voice,
-      emotion: Number.isFinite(emotion) ? clamp(Math.round(emotion), 0, 3) : DEFAULTS.emotion
+      emotion: Number.isFinite(emotion) ? clamp(Math.round(emotion), 0, 3) : DEFAULTS.emotion,
+      translateVod: raw.translateVod !== false
     };
   }
 
@@ -500,6 +956,26 @@ function rulvLiveCatchupRate(baseRate, backlog, live, maxRate) {
     }
     settings = clampSettings(next);
     const volumeNow = currentVolume();
+
+    if (pageMode === 'vod') {
+      if (vodActive) {
+        try { vodActive.audio.volume = volumeNow; } catch (_) {}
+      }
+      if ('voice' in changes || 'rate' in changes || 'emotion' in changes) {
+        invalidateVodPreloads();
+      }
+      if (!settings.voiceEnabled) {
+        stopVodActive(true);
+      }
+      if (!settings.translateVod) {
+        suspendVod();
+      }
+      if (settings.translateVod) vodTick();
+      refreshVodDucking();
+      renderOverlay();
+      return;
+    }
+
     if (currentAudio) {
       try { currentAudio.volume = volumeNow; } catch (_) {}
     }
@@ -530,5 +1006,7 @@ function rulvLiveCatchupRate(baseRate, backlog, live, maxRate) {
   window.addEventListener('pagehide', () => {
     speechQueue = [];
     stopSpeech();
+    stopVodActive(true);
+    clearVodRecords(false);
   });
 })();

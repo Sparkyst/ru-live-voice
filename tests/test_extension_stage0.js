@@ -150,6 +150,14 @@ function testPopup() {
   assert.strictEqual(popup.els.volumeValue.textContent, '100%');
   assert.strictEqual(popup.els.rateValue.textContent, '1.05×');
   assert.strictEqual(popup.els.emotionValue.textContent, 'Живо');
+  assert.strictEqual(popup.els.translateVod.checked, true, 'VOD translation is on by default');
+  popup.els.translateVod.checked = false;
+  popup.els.translateVod.dispatch('change');
+  assert.deepStrictEqual(popup.setCalls[popup.setCalls.length - 1], { translateVod: false });
+  assert.strictEqual(popup.store.translateVod, false);
+
+  popup = makePopup({ translateVod: false });
+  assert.strictEqual(popup.els.translateVod.checked, false, 'saved VOD toggle is restored');
 }
 
 testPopup();

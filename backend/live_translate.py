@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import array
 import json
+import math
 import os
 import queue
 import re
@@ -81,6 +82,8 @@ SILENCE_END_FRAMES = 24           # 480 ms pause closes the utterance
 PRE_ROLL_FRAMES = 16              # keep 320 ms before speech onset
 MAX_UTTERANCE_FRAMES = int(os.environ.get('LIVE_MAX_UTTERANCE_FRAMES', '270'))  # 5.4 s max: lower latency
 MAX_HISTORY = 24
+VOD_LOOKAHEAD_SEC = float(os.environ.get('RULIVE_VOD_LOOKAHEAD', '75'))
+VOD_MAX_SEGMENTS = 600
 USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
               '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
 STOP = threading.Event()
@@ -128,13 +131,14 @@ class State:
         self.started = time.time()
         self.last_segment_at = None
         self.video_id = VIDEO_ID
+        self.mode = 'live'
 
     def reset(self, video_id):
         with self.lock:
             self.segments = []
             self.video_id = video_id
             self.last_segment_at = None
-            self.status = 'Подключаюсь к эфиру…'
+            self.status = 'Подключаюсь к видео…'
             self.level = 'warn'
 
     def set_status(self, text, level='warn'):
@@ -142,6 +146,10 @@ class State:
             self.status = text
             self.level = level
         log('STATUS', text)
+
+    def set_mode(self, mode):
+        with self.lock:
+            self.mode = mode
 
     def add(self, en, ru, seconds, latency):
         with self.lock:
@@ -160,12 +168,133 @@ class State:
             self.last_segment_at = time.time()
         log('SEG', json.dumps(item, ensure_ascii=False))
 
-    def snapshot(self):
+    def add_vod(self, en, ru, start, end, latency=0.0):
         with self.lock:
+            self.seq += 1
+            item = {
+                'id': self.seq,
+                'en': en,
+                'ru': ru,
+                'start': round(float(start), 2),
+                'end': round(float(end), 2),
+                'at': datetime.now().strftime('%H:%M:%S'),
+                'sec': round(float(end) - float(start), 1),
+                'latency': round(latency, 1),
+            }
+            self.segments.append(item)
+            if len(self.segments) > VOD_MAX_SEGMENTS:
+                self.segments = self.segments[-VOD_MAX_SEGMENTS:]
+            self.last_segment_at = time.time()
+        log('VOD SEG', json.dumps(item, ensure_ascii=False))
+
+    def drop_vod_after(self, start):
+        """Remove VOD phrases whose media start is at or after a new run point."""
+        with self.lock:
+            self.segments = [s for s in self.segments
+                             if not ('start' in s and s['start'] >= start)]
+
+    def snapshot(self, t=None):
+        with self.lock:
+            segments = list(self.segments)
+            mode = self.mode
+            if mode == 'vod':
+                if t is None:
+                    t = 0.0
+                lo = max(0.0, float(t) - 10.0)
+                hi = float(t) + VOD_LOOKAHEAD_SEC
+                segments = [s for s in segments
+                            if isinstance(s.get('start'), (int, float))
+                            and lo <= s['start'] <= hi]
+                segments.sort(key=lambda s: s['start'])
             return {'status': self.status, 'level': self.level,
-                    'segments': list(self.segments), 'seq': self.seq,
+                    'segments': segments, 'seq': self.seq,
                     'uptime': int(time.time() - self.started),
-                    'videoId': self.video_id, 'videoUrl': watch_url(self.video_id)}
+                    'videoId': self.video_id, 'videoUrl': watch_url(self.video_id),
+                    'mode': mode}
+
+
+class VodState:
+    """Shared state of the normal-video (VOD) capture session."""
+
+    def __init__(self, lookahead):
+        self.lock = threading.Lock()
+        self.lookahead = float(lookahead)
+        self.playhead = 0.0
+        self.playhead_at = 0.0
+        self.gen = None
+        self.epoch = 0
+        self.run_from = 0.0
+        self.processed_until = 0.0
+        self.pending = None
+
+    def clear(self):
+        with self.lock:
+            self.gen = None
+            self.pending = None
+            self.run_from = 0.0
+            self.processed_until = 0.0
+
+    def set_playhead(self, seconds):
+        with self.lock:
+            self.playhead = max(0.0, float(seconds))
+            self.playhead_at = time.time()
+
+    def get_playhead(self):
+        with self.lock:
+            return self.playhead
+
+    def begin(self, gen, start):
+        with self.lock:
+            self.gen = gen
+            self.epoch += 1
+            self.run_from = float(start)
+            self.processed_until = float(start)
+            self.pending = None
+            return self.epoch
+
+    def get_session(self, gen):
+        with self.lock:
+            if self.gen != gen:
+                return None
+            return self.epoch, self.run_from
+
+    def mark_processed(self, gen, epoch, until):
+        with self.lock:
+            if self.gen == gen and self.epoch == epoch and self.pending is None:
+                if until > self.processed_until:
+                    self.processed_until = float(until)
+
+    def request_seek(self, t, gen):
+        with self.lock:
+            if self.gen != gen or self.pending is not None:
+                return None
+            if t < self.run_from - 2.0 or t > self.processed_until + 5.0:
+                self.pending = max(0.0, float(t) - 1.0)
+                return self.pending
+            return None
+
+    def consume_pending(self, gen):
+        with self.lock:
+            if self.gen != gen or self.pending is None:
+                return None
+            start = self.pending
+            self.pending = None
+            return start
+
+    def has_pending(self, gen):
+        with self.lock:
+            return self.gen == gen and self.pending is not None
+
+    def is_epoch_valid(self, gen, epoch):
+        with self.lock:
+            return self.gen == gen and self.epoch == epoch and self.pending is None
+
+    def should_abort(self, gen, epoch):
+        return not self.is_epoch_valid(gen, epoch)
+
+    def get_processed(self):
+        with self.lock:
+            return self.processed_until, self.playhead
 
 
 class Target:
@@ -198,6 +327,7 @@ class Target:
             proc = self.proc
         log('Switching to stream', video_id)
         STATE.reset(video_id)
+        VOD.clear()
         if proc is not None:
             try:
                 proc.terminate()
@@ -219,6 +349,7 @@ class Target:
 
 
 STATE = State()
+VOD = VodState(VOD_LOOKAHEAD_SEC)
 TARGET = Target(VIDEO_ID)
 
 # Started from the browser (native messaging): stop when nobody watches.
@@ -382,6 +513,92 @@ def read_audio(stream, items: queue.Queue, gen: int = 0):
             pass
 
 
+def read_vod_audio(stream, items, gen, epoch, run_from):
+    """Endpoint fast VOD PCM and stamp every phrase with media seconds.
+
+    Reading is throttled only when the reader reaches playhead + LOOKAHEAD.
+    At that point it simply stops reading stdout (ffmpeg blocks on the full
+    pipe) until the playhead advances or a seek makes the epoch stale.
+    """
+    pre = deque(maxlen=PRE_ROLL_FRAMES)
+    seg = []
+    voiced = 0
+    silence = 0
+    speaking = False
+    frame_index = 0
+    segment_start_index = 0
+    while not STOP.is_set():
+        if VOD.should_abort(gen, epoch) or TARGET.get()[1] != gen:
+            break
+        # Lookahead boundary: stop consuming stdout until the user's playhead
+        # catches up (or a seek/stop invalidates this epoch).
+        while not STOP.is_set():
+            if VOD.should_abort(gen, epoch) or TARGET.get()[1] != gen:
+                break
+            if run_from + frame_index * 0.020 < VOD.get_playhead() + VOD.lookahead:
+                break
+            time.sleep(0.05)
+        if STOP.is_set() or VOD.should_abort(gen, epoch) or TARGET.get()[1] != gen:
+            break
+        frame = stream.read(FRAME_BYTES)
+        if not frame or len(frame) < FRAME_BYTES:
+            break
+        rms = pcm_rms(frame)
+        if not speaking:
+            pre.append((frame, frame_index))
+            if rms >= VOICE_START_RMS:
+                seg = list(pre)
+                voiced = 1
+                silence = 0
+                speaking = True
+                segment_start_index = seg[0][1]
+            frame_index += 1
+            if frame_index % 10 == 0:
+                VOD.mark_processed(gen, epoch, run_from + frame_index * 0.020)
+            continue
+        seg.append((frame, frame_index))
+        if rms >= VOICE_START_RMS:
+            voiced += 1
+            silence = 0
+        else:
+            silence += 1
+        ending = silence >= SILENCE_END_FRAMES or len(seg) >= MAX_UTTERANCE_FRAMES
+        if ending:
+            if voiced >= MIN_VOICED_FRAMES:
+                pcm = b''.join(frame for frame, _ in seg)
+                reason = 'pause' if silence >= SILENCE_END_FRAMES else 'maxlen'
+                start = run_from + segment_start_index * 0.020
+                end = run_from + (frame_index + 1) * 0.020
+                item = {'pcm': pcm, 'cut_at': time.time(), 'speech_started': time.time(),
+                        'gen': gen, 'epoch': epoch, 'vod': True,
+                        'start': start, 'end': end}
+                log('VOD ENDPOINT reason=%s start=%.2f end=%.2f voiced=%d frames=%d' %
+                    (reason, start, end, voiced, len(seg)))
+                try:
+                    items.put(item, timeout=3)
+                except queue.Full:
+                    log('Processor backlog: dropping an utterance')
+            speaking = False
+            seg = []
+            voiced = 0
+            silence = 0
+            pre.clear()
+        frame_index += 1
+        if frame_index % 10 == 0:
+            VOD.mark_processed(gen, epoch, run_from + frame_index * 0.020)
+    if (speaking and voiced >= MIN_VOICED_FRAMES and not STOP.is_set()
+            and TARGET.get()[1] == gen and VOD.is_epoch_valid(gen, epoch)):
+        start = run_from + segment_start_index * 0.020
+        end = run_from + frame_index * 0.020
+        try:
+            items.put({'pcm': b''.join(frame for frame, _ in seg), 'cut_at': time.time(),
+                       'speech_started': time.time(), 'gen': gen, 'epoch': epoch,
+                       'vod': True, 'start': start, 'end': end}, timeout=3)
+        except queue.Full:
+            pass
+    VOD.mark_processed(gen, epoch, run_from + frame_index * 0.020)
+
+
 def processor(items: queue.Queue, worker: SpeechWorker):
     while True:
         item = items.get()
@@ -390,6 +607,8 @@ def processor(items: queue.Queue, worker: SpeechWorker):
         try:
             if item.get('gen', 0) != TARGET.get()[1]:
                 continue  # phrase from a stream the user has already left
+            if item.get('vod') and not VOD.is_epoch_valid(item['gen'], item.get('epoch', -1)):
+                continue  # phrase from before a seek / old capture run
             pcm = item['pcm']
             seconds = len(pcm) / (SAMPLE_RATE * 2)
             t0 = time.time()
@@ -410,8 +629,16 @@ def processor(items: queue.Queue, worker: SpeechWorker):
                 continue
             if item.get('gen', 0) != TARGET.get()[1]:
                 continue
+            if item.get('vod') and not VOD.is_epoch_valid(item['gen'], item.get('epoch', -1)):
+                continue
             now = time.time()
-            STATE.add(en, ru, seconds, now - item['speech_started'])
+            if item.get('vod'):
+                STATE.add_vod(en, ru, item['start'], item['end'], now - item['speech_started'])
+                processed, playhead = VOD.get_processed()
+                ahead = max(0.0, max(processed, item['end']) - playhead)
+                STATE.set_status('Перевод готов на %d с вперёд' % int(round(ahead)), 'ok')
+            else:
+                STATE.add(en, ru, seconds, now - item['speech_started'])
             log('PROCESSING detail stt=%.2fs total=%.2fs' % (result.get('inferenceSeconds', 0), now - t0))
         except Exception as e:
             log('Processor error:', type(e).__name__, e)
@@ -434,6 +661,19 @@ def get_audio_manifest(url):
     return urls[0]
 
 
+def get_vod_audio_manifest(url):
+    """Resolve the best audio-only URL for a normal (recorded) YouTube video."""
+    log('Resolving VOD audio manifest with yt-dlp')
+    p = stdout_probe([*YTDLP_CMD, '-q', '--no-warnings', '--no-playlist',
+                      '-f', 'bestaudio', '-g', url], timeout=120)
+    if p.returncode != 0:
+        raise RuntimeError((p.stderr or p.stdout or 'yt-dlp failed')[:1000])
+    urls = [line.strip() for line in p.stdout.splitlines() if line.strip().startswith('http')]
+    if not urls:
+        raise RuntimeError('yt-dlp returned no audio URL for this video')
+    return urls[0]
+
+
 def live_status(url) -> str:
     """yt-dlp live_status: is_live / is_upcoming / was_live / not_live ... ('' on error)."""
     try:
@@ -451,19 +691,127 @@ def stream_is_live(url) -> bool:
     return live_status(url) == 'is_live'
 
 
+def vod_capture_loop(url, gen, items: queue.Queue):
+    """Capture a normal video ahead of playback and service seeks."""
+    STATE.set_mode('vod')
+    initialized = False
+    attempt = 0
+    while not STOP.is_set() and TARGET.get()[1] == gen:
+        if not initialized:
+            pending = max(0.0, VOD.get_playhead() - 1.0)
+            initialized = True
+        else:
+            pending = VOD.consume_pending(gen)
+        if pending is not None:
+            STATE.drop_vod_after(pending)
+            VOD.begin(gen, pending)
+            attempt = 0
+        session = VOD.get_session(gen)
+        if session is None:
+            start = max(0.0, VOD.get_playhead() - 1.0)
+            STATE.drop_vod_after(start)
+            VOD.begin(gen, start)
+            session = VOD.get_session(gen)
+        epoch, run_from = session
+        STATE.set_status('Готовлю перевод…', 'warn')
+        attempt += 1
+        proc = None
+        try:
+            manifest = get_vod_audio_manifest(url)
+            if TARGET.get()[1] != gen or not VOD.is_epoch_valid(gen, epoch):
+                continue
+            args = [FFMPEG, '-hide_banner', '-nostdin', '-loglevel', 'warning',
+                    '-ss', f'{run_from:.3f}', '-i', manifest,
+                    '-vn', '-f', 's16le', '-ac', '1', '-ar', str(SAMPLE_RATE), '-']
+            log('Starting ffmpeg VOD capture for', url, 'from', round(run_from, 2),
+                'attempt', attempt)
+            proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, bufsize=0)
+            with TARGET.lock:
+                switched = TARGET.gen != gen or not VOD.is_epoch_valid(gen, epoch)
+                if not switched:
+                    TARGET.proc = proc
+            if switched:
+                continue
+
+            def drain_stderr(pr):
+                try:
+                    for line in iter(pr.stderr.readline, b''):
+                        if line.strip():
+                            log('ffmpeg:', line.decode('utf-8', 'replace').strip()[:500])
+                except Exception:
+                    pass
+            threading.Thread(target=drain_stderr, args=(proc,), daemon=True).start()
+            read_vod_audio(proc.stdout, items, gen, epoch, run_from)
+            log('VOD audio stream ended')
+            if STOP.is_set():
+                break
+            if TARGET.get()[1] != gen:
+                return
+            if VOD.has_pending(gen):
+                continue
+            processed, playhead = VOD.get_processed()
+            if processed <= run_from + 0.05:
+                STATE.set_status('Не удалось загрузить видео — пробую снова…', 'error')
+                end = time.time() + 2.5
+                while (time.time() < end and not STOP.is_set()
+                       and TARGET.get()[1] == gen and not VOD.has_pending(gen)):
+                    time.sleep(0.1)
+                continue
+            ahead = max(0.0, processed - playhead)
+            STATE.set_status('Перевод готов на %d с вперёд' % int(round(ahead)), 'ok')
+            # The file has ended (or this run was exhausted). Keep the HTTP
+            # board alive; a seek or another video wakes the loop.
+            while (not STOP.is_set() and TARGET.get()[1] == gen
+                   and not VOD.has_pending(gen)):
+                time.sleep(0.2)
+        except Exception as e:
+            log('VOD capture error:', type(e).__name__, e)
+            if TARGET.get()[1] == gen and not STOP.is_set():
+                STATE.set_status('Ошибка загрузки видео — пробую снова…', 'error')
+                end = time.time() + 2.5
+                while (time.time() < end and not STOP.is_set()
+                       and TARGET.get()[1] == gen and not VOD.has_pending(gen)):
+                    time.sleep(0.1)
+        finally:
+            with TARGET.lock:
+                if TARGET.proc is proc:
+                    TARGET.proc = None
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                for stream in (proc.stdout, proc.stderr):
+                    try:
+                        if stream is not None:
+                            stream.close()
+                    except Exception:
+                        pass
+        if attempt >= 25 and TARGET.get()[1] == gen:
+            STATE.set_status('Не удалось загрузить видео. Проверьте соединение и обновите страницу', 'error')
+            while (not STOP.is_set() and TARGET.get()[1] == gen
+                   and not VOD.has_pending(gen)):
+                time.sleep(0.2)
+
+
 def capture_loop(items: queue.Queue):
     attempt = 0
     checked_gen = None
     while not STOP.is_set():
         video_id, gen = TARGET.get()
         if not video_id:
-            STATE.set_status('Откройте прямой эфир YouTube — перевод подключится сам', 'warn')
+            STATE.set_status('Откройте видео YouTube — перевод подключится сам', 'warn')
             TARGET.wait_change(gen)
             continue
         url = watch_url(video_id)
         if checked_gen != gen:
             attempt = 0
-            STATE.set_status('Проверяю, что это прямой эфир…', 'warn')
+            STATE.set_status('Проверяю видео…', 'warn')
             status = live_status(url)
             if TARGET.get()[1] != gen:
                 continue
@@ -472,13 +820,14 @@ def capture_loop(items: queue.Queue):
                 TARGET.wait_change(gen, 30)
                 continue
             if status in ('was_live', 'not_live', 'post_live'):
-                STATE.set_status('Это не прямой эфир. RU Live Voice переводит только прямые эфиры YouTube', 'ended')
-                TARGET.wait_change(gen)
+                STATE.set_mode('vod')
+                vod_capture_loop(url, gen, items)
                 continue
             if status != 'is_live':
                 STATE.set_status('Не удалось проверить эфир — пробую снова…', 'error')
                 TARGET.wait_change(gen, 5)
                 continue
+            STATE.set_mode('live')
             checked_gen = gen
         attempt += 1
         proc = None
@@ -515,7 +864,12 @@ def capture_loop(items: queue.Queue):
                 break
             if TARGET.get()[1] != gen:
                 continue
-            if not stream_is_live(url):
+            end_status = live_status(url)
+            if end_status in ('was_live', 'post_live', 'not_live'):
+                STATE.set_mode('vod')
+                vod_capture_loop(url, gen, items)
+                continue
+            if end_status != 'is_live':
                 STATE.set_status('Эфир закончился. Спасибо за просмотр!', 'ended')
                 TARGET.wait_change(gen)
                 continue
@@ -537,6 +891,12 @@ def capture_loop(items: queue.Queue):
                 except Exception:
                     try:
                         proc.kill()
+                    except Exception:
+                        pass
+                for stream in (proc.stdout, proc.stderr):
+                    try:
+                        if stream is not None:
+                            stream.close()
                     except Exception:
                         pass
         if attempt >= 25 and TARGET.get()[1] == gen:
@@ -656,14 +1016,44 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/api/state':
             # Only the extension may switch streams: a custom header cannot be sent
             # cross-origin by ordinary web pages without a CORS preflight we never allow.
-            if self.headers.get('X-RULV') == '1':
-                q = urllib.parse.parse_qs(parts.query)
+            q = urllib.parse.parse_qs(parts.query)
+            t_val = None
+            try:
+                candidate = float((q.get('t') or [''])[0])
+                if math.isfinite(candidate):
+                    t_val = max(0.0, candidate)
+            except (TypeError, ValueError):
+                pass
+            trusted = self.headers.get('X-RULV') == '1'
+            if not trusted or not q.get('vod'):
+                t_val = None
+            if trusted:
                 if q.get('alive'):
                     LAST_ALIVE[0] = time.time()
                 watch = (q.get('watch') or [''])[0]
                 if watch:
-                    TARGET.request(watch, focus=bool(q.get('focus')))
-            self.send_body(json.dumps(STATE.snapshot(), ensure_ascii=False).encode('utf-8'),
+                    switched = TARGET.request(watch, focus=bool(q.get('focus')))
+                    if switched:
+                        STATE.set_mode('vod' if q.get('vod') else 'live')
+                if t_val is not None:
+                    VOD.set_playhead(t_val)
+                    gen = TARGET.get()[1]
+                    pending = None
+                    if STATE.mode == 'vod':
+                        pending = VOD.request_seek(t_val, gen)
+                    if pending is not None:
+                        STATE.drop_vod_after(pending)
+                        with TARGET.lock:
+                            proc = TARGET.proc if TARGET.gen == gen else None
+                        if proc is not None:
+                            try:
+                                proc.terminate()
+                            except Exception:
+                                pass
+            snap_t = t_val
+            if snap_t is None and STATE.mode == 'vod':
+                snap_t = VOD.get_playhead()
+            self.send_body(json.dumps(STATE.snapshot(snap_t), ensure_ascii=False).encode('utf-8'),
                            'application/json; charset=utf-8')
         elif path == '/health':
             self.send_body(json.dumps({'ok': True, 'status': STATE.status}, ensure_ascii=False).encode('utf-8'),
