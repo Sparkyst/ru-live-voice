@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 import urllib.request
+import contextlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -382,6 +383,53 @@ class UnitVodState(unittest.TestCase):
             capture.join(3)
             items.put(None)
             processor.join(2)
+
+    def test_live_status_logs_stderr_and_detects_bot_check(self):
+        lt = self.lt
+        result = type('Result', (), {})()
+        result.stdout = ''
+        result.stderr = ('ERROR: [youtube] abc: Sign in to confirm you’re not a bot. '
+                         'Use --cookies-from-browser or --cookies for the authentication. ' + 'x' * 500)
+        lt.stdout_probe = lambda *args, **kwargs: result
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            status = lt.live_status('https://www.youtube.com/watch?v=AAAAAAAAAAA')
+        self.assertEqual(status, lt.YTDLP_BOT_CHECK)
+        output = buffer.getvalue()
+        self.assertIn('yt-dlp live_status stderr:', output)
+        self.assertIn('Sign in to confirm', output)
+        stderr_lines = [line for line in output.splitlines() if 'live_status stderr:' in line]
+        self.assertTrue(stderr_lines)
+        self.assertLess(len(stderr_lines[0].split('stderr:', 1)[1]), 340,
+                        'stderr log should contain only about 300 characters')
+
+        result.stderr = 'ERROR: some other yt-dlp failure ' + 'y' * 500
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            status = lt.live_status('https://www.youtube.com/watch?v=AAAAAAAAAAA')
+        self.assertEqual(status, '')
+        self.assertIn('some other yt-dlp failure', buffer.getvalue())
+
+    def test_capture_loop_shows_bot_check_message(self):
+        lt = load_lt('rulv_lt_bot_status', {
+            'RULIVE_FFMPEG': sys.executable,
+            'YT_LIVE_URL': 'https://www.youtube.com/watch?v=DDDDDDDDDDD',
+        })
+        lt.live_status = lambda url: lt.YTDLP_BOT_CHECK
+        thread = threading.Thread(target=lt.capture_loop, args=(queue.Queue(),), daemon=True)
+        thread.start()
+        try:
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                if lt.STATE.status.startswith('YouTube просит подтвердить'):
+                    break
+                time.sleep(0.02)
+            self.assertEqual(lt.STATE.status,
+                             'YouTube просит подтвердить, что вы не бот — попробуйте без VPN')
+            self.assertEqual(lt.STATE.level, 'error')
+        finally:
+            lt.STOP.set()
+            thread.join(2)
 
 
 class VodIntegration(unittest.TestCase):

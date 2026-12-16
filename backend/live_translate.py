@@ -84,6 +84,7 @@ MAX_UTTERANCE_FRAMES = int(os.environ.get('LIVE_MAX_UTTERANCE_FRAMES', '270'))  
 MAX_HISTORY = 24
 VOD_LOOKAHEAD_SEC = float(os.environ.get('RULIVE_VOD_LOOKAHEAD', '75'))
 VOD_MAX_SEGMENTS = 600
+YTDLP_BOT_CHECK = 'ytdlp_bot_check'
 USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
               '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
 STOP = threading.Event()
@@ -700,6 +701,12 @@ def live_status(url) -> str:
         p = stdout_probe([*YTDLP_CMD, '--skip-download', '--no-warnings', '--no-playlist',
                           '--print', 'live_status', url], timeout=60)
         status = p.stdout.strip().splitlines()[-1].strip() if p.stdout.strip() else ''
+        stderr = ' '.join((p.stderr or '').split())
+        if not status and stderr:
+            log('yt-dlp live_status stderr:', stderr[:300])
+        if 'sign in to confirm' in stderr.lower():
+            log('yt-dlp live_status =', YTDLP_BOT_CHECK, '(Sign in to confirm)')
+            return YTDLP_BOT_CHECK
         log('yt-dlp live_status =', status or '?')
         return status
     except Exception as e:
@@ -834,6 +841,10 @@ def capture_loop(items: queue.Queue):
             STATE.set_status('Проверяю видео…', 'warn')
             status = live_status(url)
             if TARGET.get()[1] != gen:
+                continue
+            if status == YTDLP_BOT_CHECK:
+                STATE.set_status('YouTube просит подтвердить, что вы не бот — попробуйте без VPN', 'error')
+                TARGET.wait_change(gen, 5)
                 continue
             if status == 'is_upcoming':
                 STATE.set_status('Эфир ещё не начался — жду начала', 'warn')
