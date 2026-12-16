@@ -3,7 +3,8 @@
 Бесплатный русский голос и субтитры для YouTube-эфиров в **Google Chrome** и **Яндекс Браузере**.
 
 **Страница установки: https://sparkyst.github.io/ru-live-voice/**  
-**Релизы: https://github.com/Sparkyst/ru-live-voice/releases/latest**
+**Релизы: https://github.com/Sparkyst/ru-live-voice/releases/latest**  
+**Папка с установщиком и инструкциями (Google Drive, для людей и ИИ-агентов): https://drive.google.com/drive/folders/1e2bkV4LtzNpOgobfZrh2BHluW6SOLD92**
 
 > Beta 0.3.2 · Windows 10/11 x64 и macOS 14+ (Apple Silicon) · только прямые эфиры YouTube · локальный движок без подписки.
 
