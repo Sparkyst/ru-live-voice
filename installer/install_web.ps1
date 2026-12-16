@@ -4,8 +4,8 @@
 # unpacks it to a temp folder and runs install.ps1. RULIVE_* environment variables apply.
 & {
     $ErrorActionPreference = 'Stop'
-    $version = 'v0.4.1'
-    $expected = 'a1d8cade6bcf5875ea087c4d621d94440f569d80b45d926d72ce1da5bca5ea91'
+    $version = 'v0.5.0'
+    $expected = '0924edf09160e1beae21b49ba5d9995a74ffb19ca4225bbb4598a903ffd8525f'
     $url = "https://github.com/Sparkyst/ru-live-voice/releases/download/$version/RULiveVoice-Installer-Files.zip"
     $tmp = Join-Path $env:TEMP ('RULiveVoiceSetup_' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null

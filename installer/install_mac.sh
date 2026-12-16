@@ -6,7 +6,7 @@
 #   RULIVE_VERSION (git tag, default below), RULIVE_NO_OPEN=1, RULIVE_NO_SHORTCUTS=1, RULIVE_SKIP_BACKEND=1
 set -euo pipefail
 
-VERSION="${RULIVE_VERSION:-v0.4.1}"
+VERSION="${RULIVE_VERSION:-v0.5.0}"
 REPO="Sparkyst/ru-live-voice"
 INSTALL_DIR="${RULIVE_INSTALL_DIR:-$HOME/RULiveVoice}"
 UV_URL="https://github.com/astral-sh/uv/releases/download/0.12.17/uv-aarch64-apple-darwin.tar.gz"

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "RU Live Voice — русский голос для эфира",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqwlJA576MWaSjnrYYoUI72GE9JzHn2ioMDEkq4KPGgPeysYjKTljzown/blFeKX+JNl9mbqmKKpQnuqwwQCmXG5YJzOo48AXDR0Dtw1BiGWVuI1mO0aICV4YTN9XDu7OiiDRN2amraf3LBi6HxFYvuJPGyyFXAuzsg6vDHzqNXPbiNdKGgMyF2F38AoxLaTfwhkJ4H3SgtVI9LsXtjzlUzgTE7LN2FfWCjBkxDECmF6a9IbXB/aWc1c9Mr99xJezFdDBzmFwNhOSB9MRWfX0k9Sn1yUQskiZlUNXUYGysMrrMI7scg0q44dytgGiTJrdnAilCvOy/9f1ECGyEkK14wIDAQAB",
   "description": "Нейроголос с интонациями озвучивает русский перевод YouTube-эфира. Работает в Chrome и Яндекс Браузере. Субтитры и голос поверх видео.",
   "permissions": ["storage", "nativeMessaging"],

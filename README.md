@@ -6,7 +6,7 @@
 **Релизы: https://github.com/Sparkyst/ru-live-voice/releases/latest**  
 **Папка с установщиком и инструкциями (Google Drive, для людей и ИИ-агентов): https://drive.google.com/drive/folders/1e2bkV4LtzNpOgobfZrh2BHluW6SOLD92**
 
-> Beta 0.4.1 · Windows 10/11 x64 и macOS 14+ (Apple Silicon) · прямые эфиры и обычные видео YouTube · локальный движок без подписки.
+> Beta 0.5.0 · Windows 10/11 x64 и macOS 14+ (Apple Silicon) · прямые эфиры и обычные видео YouTube · локальный движок без подписки.
 
 ## Что это
 
