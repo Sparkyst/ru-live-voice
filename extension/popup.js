@@ -19,14 +19,30 @@ const VOICES = Object.freeze([
   { id: 'eugene', label: 'Eugene — ровный, разговорный (мужской)' }
 ]);
 const EMOTION_LABELS = ['Ровно', 'Мягко', 'Живо', 'Драматично'];
+const MIN_RATE = 0.8;
+const MAX_RATE = 1.5;
 
 const $ = (id) => document.getElementById(id);
 let settings = { ...DEFAULTS };
-let saveTimer = 0;
 let testAudio = null;
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
+}
+
+function clampRate(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? clamp(number, MIN_RATE, MAX_RATE) : DEFAULTS.rate;
+}
+
+function clampVolume(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? clamp(number, 0, 1) : DEFAULTS.volume;
+}
+
+function clampEmotion(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? clamp(Math.round(number), 0, 3) : DEFAULTS.emotion;
 }
 
 function showValues() {
@@ -69,19 +85,25 @@ function testNeuralVoice() {
     testAudio = null;
   }
   const button = $('testVoice');
+  $('voiceHint').textContent = '';
+  const volume = clampVolume(settings.volume);
+  if (volume <= 0) {
+    $('voiceHint').textContent = 'Громкость 0% — звук выключен. Увеличьте громкость, чтобы проверить голос.';
+    resetTestButton();
+    return;
+  }
   button.disabled = true;
   button.textContent = 'Генерирую нейроголос…';
-  $('voiceHint').textContent = '';
 
   const text = 'Неужели это действительно работает? Отлично! Вот это совсем другой уровень — живой, выразительный голос!';
   const params = new URLSearchParams({
     text,
     voice: settings.voice,
-    rate: String(settings.rate),
-    emotion: String(settings.emotion)
+    rate: String(clampRate(settings.rate)),
+    emotion: String(clampEmotion(settings.emotion))
   });
   const audio = new Audio(TTS_URL + '?' + params.toString());
-  audio.volume = clamp(Number(settings.volume) || 1, 0.1, 1);
+  audio.volume = volume;
   testAudio = audio;
   audio.onended = resetTestButton;
   audio.onerror = () => {
@@ -99,9 +121,9 @@ function testNeuralVoice() {
 function onReady() {
   chrome.storage.local.get(DEFAULTS, (items) => {
     settings = { ...DEFAULTS, ...(items || {}) };
-    settings.rate = clamp(Number(settings.rate) || DEFAULTS.rate, 0.8, 1.45);
-    settings.volume = clamp(Number(settings.volume) || DEFAULTS.volume, 0.2, 1);
-    settings.emotion = clamp(Number.isFinite(Number(settings.emotion)) ? Number(settings.emotion) : DEFAULTS.emotion, 0, 3);
+    settings.rate = clampRate(settings.rate);
+    settings.volume = clampVolume(settings.volume);
+    settings.emotion = clampEmotion(settings.emotion);
     settings.voice = VOICES.some((v) => v.id === settings.voice) ? settings.voice : DEFAULTS.voice;
     settings.voiceEnabled = settings.voiceEnabled !== false;
     settings.muteOriginal = settings.muteOriginal !== false;
@@ -122,24 +144,22 @@ function onReady() {
     });
 
     $('emotion').addEventListener('input', (event) => {
-      settings.emotion = Number(event.target.value);
+      putSettings({ emotion: clampEmotion(event.target.value) });
       showValues();
-      clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => chrome.storage.local.set({ emotion: settings.emotion }), 120);
     });
 
     $('rate').addEventListener('input', (event) => {
-      settings.rate = Number(event.target.value);
+      putSettings({ rate: clampRate(event.target.value) });
       showValues();
-      clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => chrome.storage.local.set({ rate: settings.rate }), 120);
     });
 
     $('volume').addEventListener('input', (event) => {
-      settings.volume = Number(event.target.value);
+      putSettings({ volume: clampVolume(event.target.value) });
+      if (testAudio) {
+        try { testAudio.volume = settings.volume; } catch (_) {}
+      }
+      if (settings.volume > 0) $('voiceHint').textContent = '';
       showValues();
-      clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => chrome.storage.local.set({ volume: settings.volume }), 120);
     });
 
     $('testVoice').addEventListener('click', testNeuralVoice);

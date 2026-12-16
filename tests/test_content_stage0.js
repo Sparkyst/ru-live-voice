@@ -1,0 +1,252 @@
+'use strict';
+// Stage 0 content-script tests in a fake DOM/chrome. Run:
+//   node tests/test_content_stage0.js
+// No browser/network is used.
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const assert = require('assert');
+
+const ROOT = path.resolve(__dirname, '..');
+const SOURCE = fs.readFileSync(path.join(ROOT, 'extension', 'content.js'), 'utf8');
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+class ClassList {
+  constructor() { this.values = new Set(); }
+  add(...names) { names.forEach((name) => this.values.add(name)); }
+  remove(...names) { names.forEach((name) => this.values.delete(name)); }
+  contains(name) { return this.values.has(name); }
+}
+
+class Elem {
+  constructor(tag) {
+    this.tagName = String(tag || 'div').toUpperCase();
+    this.id = '';
+    this.className = '';
+    this.textContent = '';
+    this.style = {};
+    this.children = [];
+    this.parentElement = null;
+    this.isConnected = false;
+    this.attributes = {};
+    this.listeners = Object.create(null);
+    this.classList = new ClassList();
+  }
+  appendChild(child) {
+    if (child.parentElement) child.parentElement.children = child.parentElement.children.filter((c) => c !== child);
+    child.parentElement = this;
+    child.isConnected = true;
+    this.children.push(child);
+    return child;
+  }
+  insertBefore() {}
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  removeAttribute(name) { delete this[name]; }
+  addEventListener(type, fn) { (this.listeners[type] || (this.listeners[type] = [])).push(fn); }
+  querySelector(selector) { return findById(this, String(selector).replace(/^#/, '')) || null; }
+  pause() { this.paused = true; }
+  load() {}
+}
+
+function findById(root, id) {
+  if (root.id === id) return root;
+  for (const child of root.children || []) {
+    const found = findById(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+class FakeAudio {
+  constructor(src) {
+    this.src = src;
+    this.volume = 1;
+    this.played = false;
+    this.paused = false;
+    this.onended = null;
+    this.onerror = null;
+    FakeAudio.instances.push(this);
+  }
+  play() { this.played = true; return Promise.resolve(); }
+  pause() { this.paused = true; }
+  removeAttribute() {}
+  load() {}
+}
+FakeAudio.instances = [];
+
+function makeHarness(initialStored, initialState) {
+  const timers = [];
+  const stateQueue = [];
+  let lastState = initialState || { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok' };
+  const synthRequests = [];
+  const getStateMessages = [];
+  const storageListeners = [];
+  const stored = { ...initialStored };
+  FakeAudio.instances = [];
+
+  const body = new Elem('body');
+  body.isConnected = true;
+  const doc = new Elem('html');
+  doc.appendChild(body);
+  const video = { paused: false, muted: true, volume: 1 };
+  const player = {
+    classList: { contains: (name) => name === 'ytp-live' ? false : false },
+    querySelector: () => null
+  };
+  const document = {
+    body, documentElement: doc, fullscreenElement: null, visibilityState: 'visible',
+    readyState: 'complete',
+    hasFocus: () => true,
+    createElement: (tag) => new Elem(tag),
+    getElementById: (id) => id === 'movie_player' ? player : findById(body, id),
+    querySelector: (selector) => String(selector).includes('video') ? video : null,
+    addEventListener() {}
+  };
+  const synth = { getVoices: () => [], speak() {}, cancel() {}, pause() {}, resume() {} };
+  function setTimeoutStub(fn, ms) { timers.push({ fn, ms }); return timers.length; }
+  const chrome = {
+    runtime: {
+      id: 'test-extension',
+      lastError: undefined,
+      sendMessage(message, callback) {
+        if (message.type === 'getState') {
+          getStateMessages.push(message);
+          const state = stateQueue.length ? stateQueue.shift() : lastState;
+          lastState = state;
+          callback && callback({ ok: true, state });
+          return;
+        }
+        if (message.type === 'synthesize') {
+          synthRequests.push({ message, callback });
+          return;
+        }
+        callback && callback({ ok: false, error: 'unknown message' });
+      }
+    },
+    storage: {
+      local: {
+        get(_defaults, callback) { callback({ ...stored }); },
+        set() {}
+      },
+      onChanged: { addListener(fn) { storageListeners.push(fn); } }
+    }
+  };
+  const sandbox = {
+    console, document, chrome, location: { href: 'https://www.youtube.com/watch?v=38f14vHSCFo' },
+    URL, URLSearchParams, Blob, atob, btoa, Promise, setTimeout: setTimeoutStub, clearTimeout() {},
+    setInterval() { return 0; }, clearInterval() {}, Audio: FakeAudio,
+    speechSynthesis: synth, SpeechSynthesisUtterance: class {},
+    addEventListener() {}
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(SOURCE, sandbox, { filename: 'content.js' });
+
+  async function nextPoll(state) {
+    if (state) stateQueue.push(state);
+    assert(timers.length > 0, 'poll timer expected');
+    const timer = timers.shift();
+    assert.strictEqual(timer.ms, 650, 'poll interval');
+    timer.fn();
+    await flush();
+  }
+  function changeStorage(changes) {
+    assert(storageListeners.length === 1, 'storage listener expected');
+    storageListeners[0](changes, 'local');
+  }
+  function respondSynth(index, ok) {
+    const request = synthRequests[index];
+    assert(request, 'no synth request #' + index);
+    if (ok === false) request.callback({ ok: false, error: 'fake error' });
+    else request.callback({ ok: true, audio: Buffer.from('fake wav bytes').toString('base64') });
+  }
+  function state(seq, segments) {
+    return { seq, videoId: '38f14vHSCFo', segments: segments || [], level: 'ok', status: 'ok' };
+  }
+  return { chrome, document, video, timers, stateQueue, synthRequests, getStateMessages, changeStorage, respondSynth, nextPoll, state, stored };
+}
+
+async function testVolumeZeroAndImmediateChange() {
+  const h = makeHarness({ volume: 0, rate: 1.5, emotion: 2 }, { seq: 5, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok' });
+  await flush(); // initial getState -> baseline
+  assert.strictEqual(h.timers.length, 1);
+  assert.strictEqual(h.synthRequests.length, 0);
+
+  const first = [{ id: 6, ru: 'Привет, это субтитр.', en: 'Hello.' }];
+  await h.nextPoll(h.state(6, first));
+  assert.strictEqual(h.synthRequests.length, 0, 'volume=0: must not request TTS');
+  const overlay = findById(h.document.body, 'rulv-caption');
+  assert(overlay, 'overlay should exist');
+  assert(!overlay.classList.contains('rulv-hidden'), 'subtitles must stay visible at volume 0');
+  assert.strictEqual(findById(overlay, 'rulv-ru').textContent, first[0].ru);
+
+  // Raising volume does not replay the phrase missed while muted.
+  h.changeStorage({ volume: { oldValue: 0, newValue: 0.4 } });
+  await flush();
+  assert.strictEqual(h.synthRequests.length, 0, 'old phrase must not be replayed');
+
+  await h.nextPoll(h.state(7, [{ id: 7, ru: 'Второй субтитр.', en: 'Second.' }]));
+  assert.strictEqual(h.synthRequests.length, 1, 'new phrase should request TTS after unmute');
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(h.synthRequests[0].message.body)), {
+    text: 'Второй субтитр.', voice: 'baya', rate: 1.5, emotion: 2
+  });
+  h.respondSynth(0);
+  await flush();
+  assert.strictEqual(FakeAudio.instances.length, 1);
+  const audio = FakeAudio.instances[0];
+  assert.strictEqual(audio.volume, 0.4);
+
+  // Changing volume while a phrase is playing updates that Audio immediately.
+  h.changeStorage({ volume: { oldValue: 0.4, newValue: 0.25 } });
+  assert.strictEqual(audio.volume, 0.25, 'current audio volume changed immediately');
+  h.changeStorage({ volume: { oldValue: 0.25, newValue: 0 } });
+  assert.strictEqual(audio.volume, 0, 'current audio muted immediately');
+  assert.strictEqual(h.synthRequests.length, 1);
+
+  // New captions at zero volume are still rendered, but no new TTS request is made.
+  await h.nextPoll(h.state(8, [{ id: 8, ru: 'Третий субтитр.', en: 'Third.' }]));
+  assert.strictEqual(h.synthRequests.length, 1, 'no TTS requests after volume becomes zero');
+  assert.strictEqual(findById(h.document.body, 'rulv-ru').textContent, 'Третий субтитр.');
+}
+
+async function testRateIsExactAndNoBacklogBoost() {
+  const h = makeHarness({ volume: 1, rate: 1.5, emotion: 0 }, { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok' });
+  await flush();
+  await h.nextPoll(h.state(2, [
+    { id: 2, ru: 'Первый.', en: 'First.' },
+    { id: 3, ru: 'Второй.', en: 'Second.' },
+    { id: 4, ru: 'Третий.', en: 'Third.' }
+  ]));
+  assert.strictEqual(h.synthRequests.length, 1);
+  assert.strictEqual(h.synthRequests[0].message.body.rate, 1.5, '1.5× must not become 1.35/1.45');
+  h.respondSynth(0);
+  await flush();
+  // First queued phrase finishes -> the next one must still use exact 1.5×.
+  const firstAudio = FakeAudio.instances[0];
+  firstAudio.onended && firstAudio.onended();
+  const nextTimer = h.timers.findIndex((timer) => timer.ms === 60);
+  assert(nextTimer >= 0, 'speakNext timer expected');
+  h.timers.splice(nextTimer, 1)[0].fn();
+  await flush();
+  assert.strictEqual(h.synthRequests.length, 2);
+  assert.strictEqual(h.synthRequests[1].message.body.rate, 1.5, 'no hidden backlog boost');
+}
+
+async function testRateClampAndFallback() {
+  const h = makeHarness({ volume: 1, rate: 9, emotion: 2 }, { seq: 1, videoId: '38f14vHSCFo', segments: [], level: 'ok', status: 'ok' });
+  await flush();
+  await h.nextPoll(h.state(2, [{ id: 2, ru: 'Проверка.', en: 'Test.' }]));
+  assert.strictEqual(h.synthRequests.length, 1);
+  assert.strictEqual(h.synthRequests[0].message.body.rate, 1.5, 'invalid high rate clamps to 1.5');
+}
+
+(async () => {
+  await testVolumeZeroAndImmediateChange();
+  await testRateIsExactAndNoBacklogBoost();
+  await testRateClampAndFallback();
+  console.log('OK: content.js stage 0 tests passed');
+})().catch((error) => {
+  console.error(error && error.stack || error);
+  process.exitCode = 1;
+});

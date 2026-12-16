@@ -12,6 +12,8 @@
   // A current bridge supplies the real target ID dynamically in /api/state.
   const FALLBACK_VIDEO_ID = '38f14vHSCFo';
   const POLL_MS = 650;
+  const MIN_RATE = 0.8;
+  const MAX_RATE = 1.5;
   const DEFAULTS = Object.freeze({
     voiceEnabled: true,
     muteOriginal: true,
@@ -132,6 +134,16 @@
     return Math.min(max, Math.max(min, value));
   }
 
+  function currentVolume() {
+    const volume = Number(settings.volume);
+    return Number.isFinite(volume) ? clamp(volume, 0, 1) : DEFAULTS.volume;
+  }
+
+  function currentRate() {
+    const rate = Number(settings.rate);
+    return Number.isFinite(rate) ? clamp(rate, MIN_RATE, MAX_RATE) : DEFAULTS.rate;
+  }
+
   function base64ToBlob(base64, type) {
     const binary = atob(base64);
     const bytes = new Uint8Array(binary.length);
@@ -167,12 +179,12 @@
     // the captions usable with the browser's built-in Russian voice.
     try {
       if (!window.speechSynthesis) { speaking = false; return; }
+      const volume = currentVolume();
+      if (volume <= 0) { speaking = false; return; }
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.lang = 'ru-RU';
-      const rate = Number(settings.rate);
-      utterance.rate = Number.isFinite(rate) ? clamp(rate, 0.8, 1.3) : 1.05;
-      const volume = Number(settings.volume);
-      utterance.volume = Number.isFinite(volume) ? clamp(volume, 0.1, 1) : 1.0;
+      utterance.rate = currentRate();
+      utterance.volume = volume;
       const voices = window.speechSynthesis.getVoices() || [];
       const russian = voices.find((v) => /^ru([-_]|$)/i.test(v.lang || '') && v.localService) ||
         voices.find((v) => /^ru([-_]|$)/i.test(v.lang || ''));
@@ -195,19 +207,15 @@
   }
 
   function speakNext() {
-    if (speaking || !settings.voiceEnabled || !isTargetPage() || isVideoPaused()) return;
+    if (speaking || !settings.voiceEnabled || currentVolume() <= 0 || !isTargetPage() || isVideoPaused()) return;
     const next = speechQueue.shift();
     if (!next || !next.ru) return;
 
     speaking = true;
     const generation = speechGeneration;
-    // If translations arrived faster than speech, gently speed up so the
-    // narration does not drift further behind the live video.
-    let rate = Number(settings.rate);
-    if (!Number.isFinite(rate)) rate = 1.05;
-    const backlog = speechQueue.length;
-    if (backlog >= 1) rate = Math.min(1.35, rate * 1.1);
-    if (backlog >= 2) rate = Math.min(1.4, rate * 1.2);
+    // Use exactly the selected speed (0.8–1.5×). The old hidden backlog boost
+    // could exceed the value shown in the popup.
+    const rate = currentRate();
 
     const request = {
       type: 'synthesize',
@@ -223,6 +231,11 @@
       chrome.runtime.sendMessage(request, (response) => {
         const lastError = chrome.runtime.lastError;
         if (generation !== speechGeneration) return;
+        if (currentVolume() <= 0) {
+          // Volume was set to zero while the TTS request was in flight.
+          speaking = false;
+          return;
+        }
         if (lastError || !response || !response.ok || !response.audio) {
           console.warn('[RU Live Voice] neural TTS unavailable:', (lastError && lastError.message) || (response && response.error));
           fallbackSystemVoice(next.ru, generation);
@@ -234,8 +247,7 @@
           currentBlobUrl = url;
           const audio = new Audio(url);
           currentAudio = audio;
-          const volume = Number(settings.volume);
-          audio.volume = Number.isFinite(volume) ? clamp(volume, 0.1, 1) : 1.0;
+          audio.volume = currentVolume();
 
           const finish = () => {
             if (generation !== speechGeneration) return;
@@ -403,7 +415,7 @@
       lastSpokenId = state.seq;
     } else if (state.seq > lastSeq) {
       const paused = isVideoPaused();
-      if (settings.voiceEnabled && !paused) {
+      if (settings.voiceEnabled && currentVolume() > 0 && !paused) {
         const fresh = segments
           .filter((segment) => segment.id > lastSpokenId && segment.ru)
           .sort((a, b) => a.id - b.id);
@@ -454,8 +466,8 @@
       voiceEnabled: raw.voiceEnabled !== false,
       muteOriginal: raw.muteOriginal !== false,
       showSubtitles: raw.showSubtitles !== false,
-      rate: Number.isFinite(rate) ? clamp(rate, 0.8, 1.45) : DEFAULTS.rate,
-      volume: Number.isFinite(volume) ? clamp(volume, 0.1, 1) : DEFAULTS.volume,
+      rate: Number.isFinite(rate) ? clamp(rate, MIN_RATE, MAX_RATE) : DEFAULTS.rate,
+      volume: Number.isFinite(volume) ? clamp(volume, 0, 1) : DEFAULTS.volume,
       voice: allowedVoices.includes(raw.voice) ? raw.voice : DEFAULTS.voice,
       emotion: Number.isFinite(emotion) ? clamp(Math.round(emotion), 0, 3) : DEFAULTS.emotion
     };
@@ -478,6 +490,13 @@
       if (key in DEFAULTS) next[key] = change.newValue;
     }
     settings = clampSettings(next);
+    const volumeNow = currentVolume();
+    if (currentAudio) {
+      try { currentAudio.volume = volumeNow; } catch (_) {}
+    }
+    if (Number(previous.volume) > 0 && volumeNow <= 0) {
+      speechQueue = [];
+    }
 
     if (previous.voiceEnabled && !settings.voiceEnabled) {
       speechQueue = [];
@@ -489,7 +508,7 @@
     }
     applyMute();
     renderOverlay();
-    if (settings.voiceEnabled) speakNext();
+    if (settings.voiceEnabled && volumeNow > 0) speakNext();
   });
 
   document.addEventListener('fullscreenchange', () => {

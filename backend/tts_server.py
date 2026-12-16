@@ -51,6 +51,8 @@ VOICE_LABELS = {
 }
 DEFAULT_VOICE = 'baya'
 CACHE_MAX = 160
+MIN_RATE = 0.8
+MAX_RATE = 1.5
 
 
 def log(*args):
@@ -90,44 +92,51 @@ def clean_text(text: str) -> str:
 
 
 def emphasize_sentence(sentence: str, level: int) -> str:
-    """Add one natural emphasis marker to a sentence for Silero v5.6."""
+    """Mark one or two words for a distinct expression level.
+
+    Level 1 ("Мягко") gives a single word soft focus with intensity 1.
+    Level 2 ("Живо") emphasizes one word with double stars and intensity 2.
+    Level 3 ("Драматично") emphasizes up to two words with intensity 3.
+    Level 0 is the unmarked plain text (handled in expressive_text).
+    """
     if level <= 0 or '*' in sentence:
         return sentence
     stripped = sentence.strip()
     if not stripped:
         return sentence
-    ending = stripped[-1] if stripped[-1] in '.!?…' else ''
-    body = stripped[:-1] if ending else stripped
-
-    # Any emotion: highlight the strongest (last) evaluative / attention word.
-    found = list(EMPHASIS_WORDS.finditer(body))
-    if found:
-        m = max(found, key=lambda item: len(item.group(0)))
-        start, end = m.span()
-        return stripped[:start] + '**' + stripped[start:end] + '**' + stripped[end:]
-
-    # The quiet/exclamation mode emphasizes only exclamative sentences.
-    if ending == '!' or (level >= 3 and ending == '?'):
-        pass
-    elif level >= 2 and ending in '.!?…':
-        # At level 2+ also give statements a gentle sentence stress on the
-        # final content word. Questions already get model-native intonation.
-        if ending == '?':
-            return sentence
-    else:
+    matches = list(re.finditer(r"[A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9-]+", stripped))
+    if not matches:
         return sentence
-
-    # Find words (Cyrillic/Latin; digits are read by the model already).
-    matches = list(re.finditer(r"[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё-]+", body))
     candidates = [m for m in matches
-                  if len(m.group(0)) >= 4 and m.group(0).lower() not in SMALL_WORDS]
-    if candidates:
-        # The longest content word is usually the strongest lexical stress
-        # bearer and avoids emphasizing fillers such as "потому что".
-        m = max(candidates, key=lambda item: (len(item.group(0)), item.start()))
-        word = m.group(0)
-        return stripped[:m.start()] + '**' + word + '**' + stripped[m.end():]
-    return sentence
+                  if len(m.group(0)) >= 3 and m.group(0).lower() not in SMALL_WORDS]
+    chosen = []
+
+    # Prefer semantically strong words from the small emphasis dictionary.
+    found = sorted(EMPHASIS_WORDS.finditer(stripped),
+                   key=lambda item: (-len(item.group(0)), -item.start()))
+    for item in found:
+        if all(item.span() != taken.span() for taken in chosen):
+            chosen.append(item)
+        if len(chosen) >= (2 if level >= 3 else 1):
+            break
+
+    # Otherwise stress the longest meaningful word. This guarantees that every
+    # non-empty sentence changes for levels 1–3 (including neutral statements
+    # and short questions), so no two expression levels produce identical SSML.
+    pool = candidates or matches
+    if not chosen:
+        chosen.append(max(pool, key=lambda item: (len(item.group(0)), item.start())))
+    if level >= 3:
+        rest = [m for m in pool if all(m.span() != taken.span() for taken in chosen)]
+        if rest:
+            chosen.append(max(rest, key=lambda item: (len(item.group(0)), item.start())))
+
+    marker = '*' if level == 1 else '**'
+    out = stripped
+    for m in sorted(chosen, key=lambda item: item.start(), reverse=True):
+        start, end = m.span()
+        out = out[:start] + marker + out[start:end] + marker + out[end:]
+    return out
 
 
 def expressive_text(text: str, level: int) -> str:
@@ -156,7 +165,7 @@ class Synthesizer:
             raise RuntimeError('Silero model is not loaded')
         voice = voice if voice in VOICES else DEFAULT_VOICE
         rate = float(rate) if rate else 1.05
-        rate = min(1.45, max(0.80, rate))
+        rate = min(MAX_RATE, max(MIN_RATE, rate))
         level = int(round(float(emotion) if emotion is not None else 2.0))
         level = min(3, max(0, level))
 
@@ -177,7 +186,7 @@ class Synthesizer:
             # question/exclamation intonation. **word** adds local emphasis.
             inner = escape(marked, {'"': '&quot;', "'": '&apos;'})
             inner = f'<prosody rate="{int(round(rate * 100))}%">{inner}</prosody>'
-            if level > 0 and '**' in marked:
+            if level > 0 and '*' in marked:
                 inner = f'<intensity={level}>{inner}</intensity>'
             ssml = f'<speak>{inner}</speak>'
             try:
