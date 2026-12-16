@@ -114,6 +114,11 @@ def resolve_ffmpeg() -> str:
 FFMPEG = resolve_ffmpeg()
 
 
+def ffmpeg_command():
+    """FFmpeg executable path, or an argv prefix (tests use [python, fake.py])."""
+    return list(FFMPEG) if isinstance(FFMPEG, (list, tuple)) else [FFMPEG]
+
+
 def canonical_wav(pcm: bytes) -> bytes:
     """Build a canonical 16 kHz mono PCM16 RIFF WAV recording."""
     import struct
@@ -186,6 +191,13 @@ class State:
                 self.segments = self.segments[-VOD_MAX_SEGMENTS:]
             self.last_segment_at = time.time()
         log('VOD SEG', json.dumps(item, ensure_ascii=False))
+
+    def vod_translated_end(self):
+        """Media end of the furthest already translated VOD phrase."""
+        with self.lock:
+            ends = [s.get('end') for s in self.segments
+                    if isinstance(s.get('end'), (int, float))]
+            return max(ends) if ends else 0.0
 
     def drop_vod_after(self, start):
         """Remove VOD phrases whose media start is at or after a new run point."""
@@ -513,6 +525,19 @@ def read_audio(stream, items: queue.Queue, gen: int = 0):
             pass
 
 
+def put_vod_item(items, item, gen, epoch):
+    """Never drop a VOD phrase: wait for queue space while the epoch is valid."""
+    while not STOP.is_set():
+        if TARGET.get()[1] != gen or VOD.should_abort(gen, epoch):
+            return False
+        try:
+            items.put(item, timeout=0.5)
+            return True
+        except queue.Full:
+            continue
+    return False
+
+
 def read_vod_audio(stream, items, gen, epoch, run_from):
     """Endpoint fast VOD PCM and stamp every phrase with media seconds.
 
@@ -574,10 +599,8 @@ def read_vod_audio(stream, items, gen, epoch, run_from):
                         'start': start, 'end': end}
                 log('VOD ENDPOINT reason=%s start=%.2f end=%.2f voiced=%d frames=%d' %
                     (reason, start, end, voiced, len(seg)))
-                try:
-                    items.put(item, timeout=3)
-                except queue.Full:
-                    log('Processor backlog: dropping an utterance')
+                if not put_vod_item(items, item, gen, epoch):
+                    log('VOD phrase not queued: seek/stop invalidated the capture epoch')
             speaking = False
             seg = []
             voiced = 0
@@ -590,12 +613,9 @@ def read_vod_audio(stream, items, gen, epoch, run_from):
             and TARGET.get()[1] == gen and VOD.is_epoch_valid(gen, epoch)):
         start = run_from + segment_start_index * 0.020
         end = run_from + frame_index * 0.020
-        try:
-            items.put({'pcm': b''.join(frame for frame, _ in seg), 'cut_at': time.time(),
-                       'speech_started': time.time(), 'gen': gen, 'epoch': epoch,
-                       'vod': True, 'start': start, 'end': end}, timeout=3)
-        except queue.Full:
-            pass
+        put_vod_item(items, {'pcm': b''.join(frame for frame, _ in seg), 'cut_at': time.time(),
+                             'speech_started': time.time(), 'gen': gen, 'epoch': epoch,
+                             'vod': True, 'start': start, 'end': end}, gen, epoch)
     VOD.mark_processed(gen, epoch, run_from + frame_index * 0.020)
 
 
@@ -634,8 +654,8 @@ def processor(items: queue.Queue, worker: SpeechWorker):
             now = time.time()
             if item.get('vod'):
                 STATE.add_vod(en, ru, item['start'], item['end'], now - item['speech_started'])
-                processed, playhead = VOD.get_processed()
-                ahead = max(0.0, max(processed, item['end']) - playhead)
+                playhead = VOD.get_playhead()
+                ahead = max(0.0, STATE.vod_translated_end() - playhead)
                 STATE.set_status('Перевод готов на %d с вперёд' % int(round(ahead)), 'ok')
             else:
                 STATE.add(en, ru, seconds, now - item['speech_started'])
@@ -720,7 +740,7 @@ def vod_capture_loop(url, gen, items: queue.Queue):
             manifest = get_vod_audio_manifest(url)
             if TARGET.get()[1] != gen or not VOD.is_epoch_valid(gen, epoch):
                 continue
-            args = [FFMPEG, '-hide_banner', '-nostdin', '-loglevel', 'warning',
+            args = [*ffmpeg_command(), '-hide_banner', '-nostdin', '-loglevel', 'warning',
                     '-ss', f'{run_from:.3f}', '-i', manifest,
                     '-vn', '-f', 's16le', '-ac', '1', '-ar', str(SAMPLE_RATE), '-']
             log('Starting ffmpeg VOD capture for', url, 'from', round(run_from, 2),
@@ -758,7 +778,7 @@ def vod_capture_loop(url, gen, items: queue.Queue):
                        and TARGET.get()[1] == gen and not VOD.has_pending(gen)):
                     time.sleep(0.1)
                 continue
-            ahead = max(0.0, processed - playhead)
+            ahead = max(0.0, STATE.vod_translated_end() - playhead)
             STATE.set_status('Перевод готов на %d с вперёд' % int(round(ahead)), 'ok')
             # The file has ended (or this run was exhausted). Keep the HTTP
             # board alive; a seek or another video wakes the loop.
@@ -836,7 +856,7 @@ def capture_loop(items: queue.Queue):
             manifest = get_audio_manifest(url)
             if TARGET.get()[1] != gen:
                 continue
-            args = [FFMPEG, '-hide_banner', '-nostdin', '-loglevel', 'warning',
+            args = [*ffmpeg_command(), '-hide_banner', '-nostdin', '-loglevel', 'warning',
                     '-live_start_index', '-1', '-i', manifest,
                     '-vn', '-f', 's16le', '-ac', '1', '-ar', str(SAMPLE_RATE), '-']
             log('Starting ffmpeg live capture for', video_id, 'attempt', attempt)
@@ -864,12 +884,7 @@ def capture_loop(items: queue.Queue):
                 break
             if TARGET.get()[1] != gen:
                 continue
-            end_status = live_status(url)
-            if end_status in ('was_live', 'post_live', 'not_live'):
-                STATE.set_mode('vod')
-                vod_capture_loop(url, gen, items)
-                continue
-            if end_status != 'is_live':
+            if not stream_is_live(url):
                 STATE.set_status('Эфир закончился. Спасибо за просмотр!', 'ended')
                 TARGET.wait_change(gen)
                 continue

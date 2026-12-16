@@ -9,9 +9,7 @@ import json
 import math
 import os
 import queue
-import re
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -159,6 +157,93 @@ class UnitVodState(unittest.TestCase):
         self.assertTrue(vod.is_epoch_valid(7, new_epoch))
         self.assertEqual(vod.request_seek(48.0, 7), None)
 
+    def test_vod_queue_backpressure_keeps_all_ten_phrases(self):
+        lt = self.lt
+        lt.VOD.lookahead = 100.0
+        lt.VOD.set_playhead(0.0)
+        gen = lt.TARGET.get()[1]
+        epoch = lt.VOD.begin(gen, 0.0)
+        lt.translate_ru = lambda text: 'Привет.'
+
+        class SlowFirstWorker:
+            def __init__(self):
+                self.calls = 0
+
+            def transcribe(self, pcm):
+                self.calls += 1
+                if self.calls == 1:
+                    # Longer than the old 3 s queue.put timeout: the old
+                    # reader would drop a phrase; the new one must wait.
+                    time.sleep(3.2)
+                return {'text': 'Hello, queue.', 'inferenceSeconds': 0.01}
+
+            def restart(self):
+                pass
+
+        pcm = pcm_for([(0.2, 'silence'), (0.6, 'tone'), (0.8, 'silence')] * 10)
+        items = queue.Queue(maxsize=2)
+        processor = threading.Thread(target=lt.processor, args=(items, SlowFirstWorker()), daemon=True)
+        processor.start()
+        reader = threading.Thread(target=lt.read_vod_audio,
+                                  args=(io.BytesIO(pcm), items, gen, epoch, 0.0), daemon=True)
+        try:
+            reader.start()
+            reader.join(8)
+            self.assertFalse(reader.is_alive(), 'reader should finish once the processor drains the queue')
+            deadline = time.time() + 4
+            segments = []
+            while time.time() < deadline:
+                with lt.STATE.lock:
+                    segments = list(lt.STATE.segments)
+                if len(segments) >= 10:
+                    break
+                time.sleep(0.03)
+            self.assertEqual(len(segments), 10, 'queue maxsize=2 must not lose any of 10 VOD phrases')
+            starts = [segment['start'] for segment in segments]
+            self.assertEqual(starts, sorted(starts), 'processor must receive phrases in media start order')
+            self.assertEqual(len(set(starts)), 10)
+        finally:
+            lt.STOP.set()
+            reader.join(1)
+            items.put(None)
+            processor.join(2)
+
+    def test_status_uses_last_translated_phrase_end(self):
+        lt = self.lt
+        gen = lt.TARGET.get()[1]
+        epoch = lt.VOD.begin(gen, 0.0)
+        # Pretend the reader is 50 s ahead. The status must still use the end
+        # of the translated phrase (1.28 s), not the processed audio (50 s).
+        lt.VOD.mark_processed(gen, epoch, 50.0)
+        lt.translate_ru = lambda text: 'Привет.'
+
+        class Worker:
+            def transcribe(self, pcm):
+                return {'text': 'Hello.', 'inferenceSeconds': 0.01}
+
+            def restart(self):
+                pass
+
+        items = queue.Queue(maxsize=2)
+        items.put({'pcm': b'\0\0' * 16000, 'cut_at': time.time(),
+                   'speech_started': time.time(), 'gen': gen, 'epoch': epoch,
+                   'vod': True, 'start': 0.0, 'end': 1.28})
+        processor = threading.Thread(target=lt.processor, args=(items, Worker()), daemon=True)
+        processor.start()
+        try:
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                with lt.STATE.lock:
+                    done = bool(lt.STATE.segments) and lt.STATE.status.startswith('Перевод готов')
+                if done:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(done, 'processor must add the phrase')
+            self.assertEqual(lt.STATE.status, 'Перевод готов на 1 с вперёд')
+        finally:
+            items.put(None)
+            processor.join(2)
+
     def test_live_capture_still_produces_plain_segments(self):
         lt = load_lt('rulv_lt_live_regression', {
             'RULIVE_FFMPEG': sys.executable,
@@ -229,6 +314,75 @@ class UnitVodState(unittest.TestCase):
                 pass
             processor.join(2)
 
+    def test_live_end_is_not_switched_to_vod(self):
+        lt = load_lt('rulv_lt_live_end', {
+            'RULIVE_FFMPEG': sys.executable,
+            'YT_LIVE_URL': 'https://www.youtube.com/watch?v=CCCCCCCCCCC',
+        })
+        pcm = pcm_for([(0.2, 'silence'), (0.6, 'tone'), (0.8, 'silence')])
+        popens = []
+        vod_manifest_calls = []
+
+        class FakePopen:
+            def __init__(self, *args, **kwargs):
+                popens.append(args)
+                self.stdout = io.BytesIO(pcm)
+                self.stderr = io.BytesIO(b'')
+                self.returncode = None
+
+            def terminate(self):
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                self.returncode = -1
+
+        class FakeSubprocess:
+            DEVNULL = -3
+            PIPE = -1
+
+            @staticmethod
+            def Popen(*args, **kwargs):
+                return FakePopen(*args, **kwargs)
+
+        states = iter(['is_live', 'was_live'])
+        lt.subprocess = FakeSubprocess
+        lt.live_status = lambda url: next(states, 'was_live')
+        lt.get_audio_manifest = lambda url: 'fake-live-manifest'
+        lt.get_vod_audio_manifest = lambda url: vod_manifest_calls.append(url) or 'must-not-be-used'
+        lt.translate_ru = lambda text: 'Привет.'
+
+        class FakeWorker:
+            def transcribe(self, pcm):
+                return {'text': 'Hello live.', 'inferenceSeconds': 0.01}
+
+            def restart(self):
+                pass
+
+        items = queue.Queue(maxsize=24)
+        processor = threading.Thread(target=lt.processor, args=(items, FakeWorker()), daemon=True)
+        processor.start()
+        capture = threading.Thread(target=lt.capture_loop, args=(items,), daemon=True)
+        capture.start()
+        try:
+            deadline = time.time() + 4
+            while time.time() < deadline:
+                if lt.STATE.status == 'Эфир закончился. Спасибо за просмотр!':
+                    break
+                time.sleep(0.03)
+            self.assertEqual(lt.STATE.status, 'Эфир закончился. Спасибо за просмотр!')
+            self.assertEqual(lt.STATE.mode, 'live', 'ended live capture must not enter VOD mode')
+            self.assertEqual(len(popens), 1, 'only the live ffmpeg capture should have started')
+            self.assertEqual(vod_manifest_calls, [], 'VOD capture must not start after a live ends')
+            self.assertIsNone(lt.VOD.get_session(lt.TARGET.get()[1]))
+        finally:
+            lt.STOP.set()
+            capture.join(3)
+            items.put(None)
+            processor.join(2)
+
 
 class VodIntegration(unittest.TestCase):
     """Fake ffmpeg script + fake STT/translation on a private HTTP port."""
@@ -242,40 +396,23 @@ class VodIntegration(unittest.TestCase):
         cls.pcm_path.write_bytes(fake_audio_pcm())
         cls.log_path.write_text('', encoding='utf-8')
 
-        # A tiny real EXE (not a .cmd wrapper): Windows terminates it directly,
-        # so the fake ffmpeg cannot leave a child process holding the PCM file.
-        src = tmp / 'fake_ffmpeg.cs'
-        cls.fake_cmd = tmp / 'fake_ffmpeg.exe'
-        src.write_text(
-            'using System;\n'
-            'using System.IO;\n'
-            'class P {\n'
-            '  static void Main(string[] args) {\n'
-            '    string log = Environment.GetEnvironmentVariable("RULIVE_FAKE_LOG");\n'
-            '    File.AppendAllText(log, string.Join("\\t", args) + "\\n");\n'
-            '    string pcm = Environment.GetEnvironmentVariable("RULIVE_FAKE_PCM");\n'
-            '    using (Stream stdout = Console.OpenStandardOutput())\n'
-            '    using (FileStream input = File.OpenRead(pcm)) {\n'
-            '      input.CopyTo(stdout);\n'
-            '      stdout.Flush();\n'
-            '    }\n'
-            '  }\n'
-            '}\n',
-            encoding='utf-8'
+        # Cross-platform fake ffmpeg: the engine's FFMPEG may be an argv prefix
+        # [python, script], so this works on Windows, macOS and Linux alike.
+        cls.fake_script = tmp / 'fake_ffmpeg.py'
+        cls.fake_script.write_text(
+            'import os, sys\n'
+            'with open(os.environ["RULIVE_FAKE_LOG"], "a", encoding="utf-8") as f:\n'
+            '    f.write("\\t".join(sys.argv[1:]) + "\\n")\n'
+            'with open(os.environ["RULIVE_FAKE_PCM"], "rb") as f:\n'
+            '    sys.stdout.buffer.write(f.read())\n',
+            encoding='ascii'
         )
-        csc = r'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-        compiled = subprocess.run(
-            [csc, '/nologo', '/out:' + str(cls.fake_cmd), str(src)],
-            capture_output=True, text=True, errors='replace'
-        )
-        if compiled.returncode != 0:
-            raise RuntimeError('could not compile fake ffmpeg: ' + compiled.stdout + compiled.stderr)
         cls.port = free_port()
         cls.video_id = 'AAAAAAAAAAA'
         env = {
             'LIVE_TRANSLATE_PORT': str(cls.port),
             'YT_LIVE_URL': 'https://www.youtube.com/watch?v=' + cls.video_id,
-            'RULIVE_FFMPEG': str(cls.fake_cmd),
+            'RULIVE_FFMPEG': sys.executable,
             'RULIVE_VOD_LOOKAHEAD': '1.5',
             'RULIVE_FAKE_LOG': str(cls.log_path),
             'RULIVE_FAKE_PCM': str(cls.pcm_path),
@@ -285,6 +422,7 @@ class VodIntegration(unittest.TestCase):
         cls.saved_env = {key: os.environ.get(key) for key in env}
         os.environ.update(env)  # fake child processes need the log/PCM paths too
         lt = cls.lt
+        lt.FFMPEG = [sys.executable, str(cls.fake_script)]
         lt.live_status = lambda url: 'not_live'
         lt.get_vod_audio_manifest = lambda url: 'fake-manifest'
         lt.translate_ru = lambda text: 'Привет.'
